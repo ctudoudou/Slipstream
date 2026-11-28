@@ -1,0 +1,16 @@
+# 用户自定义例外规则, 由 update.sh 注入到 rules 最高优先级位置。
+# 格式: 每行一条, 以 "- " 开头, 顶格书写 (脚本会自动缩进)。注释行与空行会被忽略。
+# 可用策略: DIRECT / Proxy / AI / REJECT
+#
+# 示例 (按需取消注释):
+# 直连 NAS 与内网服务
+# - IP-CIDR,192.168.1.0/24,DIRECT,no-resolve
+# - DOMAIN-SUFFIX,nas.lan,DIRECT
+# 指定设备 (如 Apple TV) 强制走代理
+# - SRC-IP-CIDR,192.168.1.50/32,Proxy
+# 指定设备直连 (如游戏机)
+# - SRC-IP-CIDR,192.168.1.60/32,DIRECT
+# 某域名走 AI 组
+# - DOMAIN-SUFFIX,example-ai.com,AI
+# 屏蔽广告域名
+# - DOMAIN-SUFFIX,ads.example.com,REJECT

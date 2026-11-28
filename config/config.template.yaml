@@ -1,0 +1,161 @@
+# Slipstream - mihomo 配置模板 (由 scripts/update.sh 渲染)
+# 仅 ${VAR} 白名单变量会被替换, 其余 $ 原样保留。
+mixed-port: ${MIXED_PORT}
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: info
+ipv6: ${IPV6_ENABLE}
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: off
+external-controller: 0.0.0.0:${API_PORT}
+secret: "${API_SECRET}"
+# 面板跨域: 局域网内使用 metacubexd
+external-controller-cors:
+  allow-origins: ["*"]
+  allow-private-network: true
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  auto-detect-interface: true
+  # strict-route 会把 VM 自身流量卷入, 与"代理挂了 VM 仍能自救"冲突, 默认关闭
+  strict-route: false
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  ipv6: ${IPV6_ENABLE}
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "*.localdomain"
+    - "*.home.arpa"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "time.*.com"
+    - "ntp.*.com"
+    - "+.pool.ntp.org"
+    - "stun.*.*"
+    - "+.stun.*.*"
+    - "+.qq.com"
+    - "+.weixin.qq.com"
+    - "+.wechat.com"
+    - "+.tencent.com"
+    - "rule-set:private"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+  proxy-server-nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+  nameserver-policy:
+    "rule-set:cn,private":
+      - https://dns.alidns.com/dns-query
+      - https://doh.pub/dns-query
+
+proxy-providers:
+  primary:
+    type: http
+    url: "${SUB_URL_PRIMARY}"
+    path: ./providers/primary.yaml
+    interval: 21600
+    health-check: &hc
+      enable: true
+      url: http://cp.cloudflare.com/generate_204
+      interval: 300
+# __BACKUP_PROVIDER_ANCHOR__
+
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Auto-Fallback, Manual, DIRECT]
+  - name: Auto-Fallback
+    type: fallback
+    use: ${PROVIDER_USES}
+    url: http://cp.cloudflare.com/generate_204
+    interval: 300
+    lazy: false
+  - name: Manual
+    type: select
+    use: ${PROVIDER_USES}
+  - name: AI
+    type: url-test
+    use: ${PROVIDER_USES}
+    filter: "(?i)(美|US|United States|日本|JP|Japan|新加坡|SG|Singapore)"
+    url: http://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 50
+  - name: Direct
+    type: select
+    proxies: [DIRECT]
+
+rule-providers:
+  private:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/private.mrs"
+    path: ./ruleset/private.mrs
+    interval: 86400
+  cn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/cn.mrs"
+    path: ./ruleset/cn.mrs
+    interval: 86400
+  ai:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/openai.mrs"
+    path: ./ruleset/ai.mrs
+    interval: 86400
+  geolocation-not-cn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/geolocation-%21cn.mrs"
+    path: ./ruleset/geolocation-not-cn.mrs
+    interval: 86400
+  private-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    url: "${RULESET_BASE}/geoip/private.mrs"
+    path: ./ruleset/private-ip.mrs
+    interval: 86400
+  cn-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    url: "${RULESET_BASE}/geoip/cn.mrs"
+    path: ./ruleset/cn-ip.mrs
+    interval: 86400
+
+rules:
+  # __CUSTOM_RULES_ANCHOR__
+  # 健康检查拨测域名强制走代理, 保证拨测有意义
+  - DOMAIN,cp.cloudflare.com,Proxy
+  - RULE-SET,private,DIRECT
+  - RULE-SET,private-ip,DIRECT,no-resolve
+  - RULE-SET,ai,AI
+  - RULE-SET,cn,DIRECT
+  - RULE-SET,cn-ip,DIRECT,no-resolve
+  - RULE-SET,geolocation-not-cn,Proxy
+  - MATCH,Proxy

@@ -1,0 +1,8 @@
+# 敏感与运行时文件
+.env
+runtime/
+*.bak
+*.bak.*
+*.new
+.DS_Store
+__pycache__/
