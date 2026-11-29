@@ -18,9 +18,12 @@ services:
       - /dev/net/tun:/dev/net/tun
     volumes:
       - ./runtime:/root/.config/mihomo
+    environment:
+      - API_SECRET=${API_SECRET}
+      - API_PORT=${API_PORT}
     logging: *default-logging
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null --header 'Authorization: Bearer ${API_SECRET}' http://127.0.0.1:${API_PORT}/version || exit 1"]
+      test: ["CMD-SHELL", 'wget -q -O /dev/null --header "Authorization: Bearer $$API_SECRET" "http://127.0.0.1:$$API_PORT/version" || exit 1']
       interval: 30s
       timeout: 5s
       retries: 3
