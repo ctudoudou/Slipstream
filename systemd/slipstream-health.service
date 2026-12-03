@@ -1,0 +1,14 @@
+[Unit]
+Description=Slipstream Health Check and Self-Healing
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__SLIPSTREAM_ROOT__
+ExecStart=__SLIPSTREAM_ROOT__/scripts/healthcheck.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

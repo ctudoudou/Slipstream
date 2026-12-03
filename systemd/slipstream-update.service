@@ -1,0 +1,15 @@
+[Unit]
+Description=Slipstream Configuration and Ruleset Update
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__SLIPSTREAM_ROOT__
+ExecStart=__SLIPSTREAM_ROOT__/scripts/update.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
