@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PASS_COUNT=0
+FAIL_COUNT=0
+
+TMP_BASE="$(mktemp -d)"
+trap 'rm -rf "$TMP_BASE"' EXIT
+
+pass() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+  printf '  [PASS] %s\n' "$1"
+}
+
+fail() {
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  printf '  [FAIL] %s\n' "$1" >&2
+}
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local label="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    pass "$label"
+  else
+    fail "$label (expected='${expected}', actual='${actual}')"
+  fi
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    pass "$label"
+  else
+    fail "$label (missing '${needle}')"
+  fi
+}
+
+assert_not_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    pass "$label"
+  else
+    fail "$label (unexpected '${needle}')"
+  fi
+}
+
+setup_mock_workspace() {
+  local ws="$1"
+  mkdir -p "${ws}/config" "${ws}/scripts/lib" "${ws}/runtime/providers" "${ws}/runtime/ruleset" "${ws}/runtime/backups" "${ws}/locks" "${ws}/bin"
+  cp -f "${REPO_ROOT}/config/config.template.yaml" "${ws}/config/"
+  cp -f "${REPO_ROOT}/config/custom-rules.yaml" "${ws}/config/"
+  cp -f "${REPO_ROOT}/docker-compose.yml" "${ws}/"
+  cp -f "${REPO_ROOT}/scripts/"*.sh "${ws}/scripts/"
+  cp -f "${REPO_ROOT}/scripts/lib/"*.sh "${ws}/scripts/lib/"
+
+  cat > "${ws}/bin/flock" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "${ws}/bin/flock"
+
+  cat > "${ws}/runtime/providers/primary.yaml" <<'EOF'
+proxies:
+  - { name: "US-01", type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: test }
+EOF
+  cp -f "${ws}/runtime/providers/primary.yaml" "${ws}/runtime/providers/backup.yaml"
+
+  local f
+  for f in private.mrs cn.mrs ai.mrs geolocation-not-cn.mrs private-ip.mrs cn-ip.mrs; do
+    printf '0123456789abcdef0123456789abcdef' > "${ws}/runtime/ruleset/${f}"
+  done
+
+  cat > "${ws}/.env" <<'EOF'
+VM_STATIC_IP=192.168.1.2/24
+VM_GATEWAY=192.168.1.1
+VM_HOST_DNS=223.5.5.5
+MIHOMO_IMAGE=metacubex/mihomo:v1.19.34
+METACUBEXD_IMAGE=ghcr.io/metacubex/metacubexd:latest
+API_SECRET=test_strong_secret_123
+MIXED_PORT=7890
+API_PORT=9090
+WEBUI_PORT=8080
+SUB_URL_PRIMARY=https://example.com/sub/primary
+SUB_URL_BACKUP=
+IPV6_ENABLE=false
+SUB_FETCH_MODE=auto
+SUB_FETCH_PROXY=
+RULESET_BASE=https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo
+HEALTH_FAIL_THRESHOLD=2
+HEALTH_RESTART_COOLDOWN=600
+NOTIFY_TYPE=none
+TG_BOT_TOKEN=
+TG_CHAT_ID=
+BARK_URL=
+WEBHOOK_URL=
+EOF
+  chmod 600 "${ws}/.env"
+}
+
+echo "=== 1. Shell 语法检查 ==="
+for s in "${REPO_ROOT}"/scripts/*.sh "${REPO_ROOT}"/scripts/lib/*.sh "${REPO_ROOT}"/tests/*.sh; do
+  if bash -n "$s"; then
+    pass "bash -n $(basename "$s")"
+  else
+    fail "bash -n $(basename "$s")"
+  fi
+done
+
+echo "=== 2. common.sh 校验函数测试 ==="
+(
+  # shellcheck source=scripts/lib/common.sh
+  source "${REPO_ROOT}/scripts/lib/common.sh"
+
+  is_valid_ipv4 "192.168.1.2" && echo "OK1"
+  ! is_valid_ipv4 "192.168.01.2" && echo "OK2"
+  ! is_valid_ipv4 "256.1.1.1" && echo "OK3"
+  is_valid_ipv4_cidr "192.168.1.2/24" && echo "OK4"
+  ! is_valid_ipv4_cidr "192.168.1.2/33" && echo "OK5"
+  is_valid_port "7890" && echo "OK6"
+  ! is_valid_port "0" && echo "OK7"
+  ! is_valid_port "70000" && echo "OK8"
+) > "${TMP_BASE}/common_out.txt"
+assert_eq "8" "$(grep -c '^OK' "${TMP_BASE}/common_out.txt")" "IPv4/CIDR/Port 边界校验全部通过"
+
+test_validate_env_case() {
+  local label="$1"
+  local scope="$2"
+  local expect_ok="$3"
+  local overrides="$4"
+  local ws="${TMP_BASE}/val_${PASS_COUNT}_${FAIL_COUNT}"
+  setup_mock_workspace "$ws"
+  printf '\n%s\n' "$overrides" >> "${ws}/.env"
+
+  local rc=0
+  (
+    export SLIPSTREAM_ROOT="$ws"
+    # shellcheck source=scripts/lib/common.sh
+    source "${ws}/scripts/lib/common.sh"
+    load_env
+    validate_env "$scope"
+  ) >/dev/null 2>&1 || rc=$?
+
+  if [[ "$expect_ok" == "1" && "$rc" -eq 0 ]]; then
+    pass "$label"
+  elif [[ "$expect_ok" == "0" && "$rc" -ne 0 ]]; then
+    pass "$label"
+  else
+    fail "$label (expect_ok=${expect_ok}, rc=${rc})"
+  fi
+}
+
+test_validate_env_case "validate_env vm 合法配置通过" "vm" "1" ""
+test_validate_env_case "validate_env 拒绝默认 change_me 密钥" "core" "0" "API_SECRET=change_me_abc"
+test_validate_env_case "validate_env 拒绝含双引号的 API_SECRET" "core" "0" 'API_SECRET=bad"secret'
+test_validate_env_case "validate_env 拒绝 VM_HOST_DNS=127.0.0.1" "vm" "0" "VM_HOST_DNS=127.0.0.1"
+test_validate_env_case "validate_env 拒绝 proxy 模式未配置代理" "core" "0" "SUB_FETCH_MODE=proxy"
+test_validate_env_case "validate_env 拒绝非法冷却时间" "core" "0" "HEALTH_RESTART_COOLDOWN=abc"
+
+echo "=== 3. update.sh 渲染、预检与回滚测试 ==="
+WS_UPD="${TMP_BASE}/ws_update"
+setup_mock_workspace "$WS_UPD"
+
+cat > "${WS_UPD}/config/custom-rules.yaml" <<'EOF'
+# 注释行应被忽略
+
+- DOMAIN-SUFFIX,nas.lan,DIRECT
+- SRC-IP-CIDR,192.168.1.50/32,Proxy
+EOF
+
+cat > "${WS_UPD}/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${MOCK_DOCKER_FAIL:-0}" == "1" ]]; then
+  echo "mock mihomo -t error: invalid yaml" >&2
+  exit 1
+fi
+exit 0
+EOF
+chmod +x "${WS_UPD}/bin/docker"
+
+cat > "${WS_UPD}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+log_file="${MOCK_CURL_LOG:-/dev/null}"
+printf '%s\n' "$*" >> "$log_file"
+if [[ "${MOCK_CURL_SEQUENCE:-}" != "" ]]; then
+  seq_file="${MOCK_CURL_SEQUENCE}"
+  code="$(head -n1 "$seq_file" 2>/dev/null || echo "204")"
+  tail -n +2 "$seq_file" > "${seq_file}.next" 2>/dev/null || true
+  mv -f "${seq_file}.next" "$seq_file"
+  printf '%s' "$code"
+  exit 0
+fi
+printf '204'
+EOF
+chmod +x "${WS_UPD}/bin/curl"
+
+# 3.1 单订阅 --init --skip-fetch
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  bash "${WS_UPD}/scripts/update.sh" --init --skip-fetch >/dev/null 2>&1
+
+cfg_single="$(cat "${WS_UPD}/runtime/config.yaml")"
+assert_contains "$cfg_single" 'secret: "test_strong_secret_123"' "单订阅渲染替换 API_SECRET"
+assert_contains "$cfg_single" '  - DOMAIN-SUFFIX,nas.lan,DIRECT' "自定义规则正确缩进注入"
+assert_contains "$cfg_single" 'proxies: [Auto-Primary, Manual, DIRECT]' "单订阅 Proxy 组不含 Auto-Backup"
+assert_not_contains "$cfg_single" 'Auto-Backup' "单订阅不包含 Auto-Backup 组"
+assert_not_contains "$cfg_single" '__CUSTOM_RULES_ANCHOR__' "锚点占位符已清理"
+
+# 3.2 无变更重复运行跳过热重载
+: > "${WS_UPD}/curl.log"
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  MOCK_CURL_LOG="${WS_UPD}/curl.log" \
+  bash "${WS_UPD}/scripts/update.sh" --skip-fetch >/dev/null 2>&1
+assert_eq "0" "$(wc -l < "${WS_UPD}/curl.log" | tr -d ' ')" "配置与资产未变化时跳过 API 重载"
+
+# 3.3 双订阅更新 + 备份生成 + API 热重载
+printf '\nSUB_URL_BACKUP=https://example.com/sub/backup\n' >> "${WS_UPD}/.env"
+: > "${WS_UPD}/curl.log"
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  MOCK_CURL_LOG="${WS_UPD}/curl.log" \
+  bash "${WS_UPD}/scripts/update.sh" --skip-fetch >/dev/null 2>&1
+
+cfg_dual="$(cat "${WS_UPD}/runtime/config.yaml")"
+assert_contains "$cfg_dual" 'url: "https://example.com/sub/backup"' "双订阅注入 backup provider"
+assert_contains "$cfg_dual" 'name: Auto-Backup' "双订阅注入 Auto-Backup 策略组"
+assert_contains "$cfg_dual" 'proxies: [Auto-Primary, Auto-Backup, Manual, DIRECT]' "双订阅 Proxy 组包含 Auto-Backup"
+assert_eq "1" "$(ls -1 "${WS_UPD}/runtime/backups"/config.*.yaml | wc -l | tr -d ' ')" "配置变更自动生成历史备份"
+assert_contains "$(cat "${WS_UPD}/curl.log")" '/configs?force=true' "配置变更触发 API 热重载"
+
+# 3.4 预检失败拦截，现网配置不被破坏
+before_hash="$(shasum -a 256 "${WS_UPD}/runtime/config.yaml" | awk '{print $1}')"
+printf '\nMIXED_PORT=7899\n' >> "${WS_UPD}/.env"
+rc=0
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  MOCK_DOCKER_FAIL=1 \
+  bash "${WS_UPD}/scripts/update.sh" --skip-fetch >/dev/null 2>&1 || rc=$?
+after_hash="$(shasum -a 256 "${WS_UPD}/runtime/config.yaml" | awk '{print $1}')"
+assert_eq "1" "$rc" "mihomo -t 预检失败返回非零退出码"
+assert_eq "$before_hash" "$after_hash" "预检失败后现网 config.yaml 保持原样"
+
+# 3.5 热重载失败自动回滚
+printf '500\n204\n' > "${WS_UPD}/curl_seq.txt"
+rc=0
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  MOCK_CURL_SEQUENCE="${WS_UPD}/curl_seq.txt" \
+  bash "${WS_UPD}/scripts/update.sh" --skip-fetch >/dev/null 2>&1 || rc=$?
+rollback_hash="$(shasum -a 256 "${WS_UPD}/runtime/config.yaml" | awk '{print $1}')"
+assert_eq "1" "$rc" "热重载失败后脚本返回非零退出码"
+assert_eq "$before_hash" "$rollback_hash" "热重载失败自动回滚恢复原配置"
+
+echo "=== 4. rollback.sh 测试 ==="
+list_out="$(SLIPSTREAM_ROOT="$WS_UPD" bash "${WS_UPD}/scripts/rollback.sh" --list)"
+assert_contains "$list_out" '[1] config.' "rollback.sh --list 列出历史备份"
+
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  bash "${WS_UPD}/scripts/rollback.sh" --dry-run 1 >/dev/null 2>&1
+pass "rollback.sh --dry-run 预检通过"
+
+PATH="${WS_UPD}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_UPD" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_UPD}/locks" \
+  bash "${WS_UPD}/scripts/rollback.sh" 1 >/dev/null 2>&1
+pre_rb_count="$(ls -1 "${WS_UPD}/runtime/backups"/config.pre-rollback.*.yaml 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "1" "$pre_rb_count" "rollback.sh 回滚前自动保留 pre-rollback 快照"
+
+echo "=== 5. healthcheck.sh 状态机与重启冷却测试 ==="
+WS_HC="${TMP_BASE}/ws_health"
+setup_mock_workspace "$WS_HC"
+printf '\nSUB_URL_BACKUP=https://example.com/sub/backup\n' >> "${WS_HC}/.env"
+
+cat > "${WS_HC}/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "inspect" ]]; then
+  echo "${MOCK_CORE_RUNNING:-true}"
+  exit 0
+fi
+if [[ "$1" == "compose" ]]; then
+  echo "restart" >> "${MOCK_RESTART_LOG}"
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "${WS_HC}/bin/docker"
+
+cat > "${WS_HC}/bin/dig" <<'EOF'
+#!/usr/bin/env bash
+echo "${MOCK_DIG_OUT:-14.215.177.38}"
+EOF
+chmod +x "${WS_HC}/bin/dig"
+
+cat > "${WS_HC}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+args="$*"
+if [[ "$args" == *"generate_204"* ]]; then
+  printf '%s' "${MOCK_PROXY_HTTP:-204}"
+  exit 0
+fi
+if [[ "$args" == *"/proxies/Proxy"* && "$args" != *"-X PUT"* ]]; then
+  printf '{"now":"Auto-Primary"}'
+  exit 0
+fi
+if [[ "$args" == *"-X PUT"* ]]; then
+  printf '%s\n' "$args" >> "${MOCK_API_PUT_LOG:-/dev/null}"
+  printf '204'
+  exit 0
+fi
+printf '204'
+EOF
+chmod +x "${WS_HC}/bin/curl"
+
+HC_STATE="${WS_HC}/health_state"
+RESTART_LOG="${WS_HC}/restarts.log"
+API_PUT_LOG="${WS_HC}/api_put.log"
+: > "$RESTART_LOG"
+: > "$API_PUT_LOG"
+
+# 5.1 正常巡检
+PATH="${WS_HC}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_HC" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_HC}/locks" \
+  SLIPSTREAM_STATE_FILE="$HC_STATE" \
+  MOCK_RESTART_LOG="$RESTART_LOG" \
+  bash "${WS_HC}/scripts/healthcheck.sh" >/dev/null 2>&1
+pass "healthcheck.sh 正常巡检返回 0"
+
+# 5.2 DNS 连续失败 3 次：第 1 次不重启，第 2 次重启，第 3 次冷却跳过
+for i in 1 2 3; do
+  rc=0
+  PATH="${WS_HC}/bin:${PATH}" \
+    SLIPSTREAM_ROOT="$WS_HC" \
+    SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+    SLIPSTREAM_LOCK_DIR="${WS_HC}/locks" \
+    SLIPSTREAM_STATE_FILE="$HC_STATE" \
+    MOCK_DIG_OUT="198.18.0.5" \
+    MOCK_RESTART_LOG="$RESTART_LOG" \
+    bash "${WS_HC}/scripts/healthcheck.sh" >/dev/null 2>&1 || rc=$?
+  assert_eq "1" "$rc" "DNS 故障第 ${i} 次返回退出码 1"
+done
+assert_eq "1" "$(wc -l < "$RESTART_LOG" | tr -d ' ')" "DNS 连续失败 3 次仅重启 1 次（冷却退避生效）"
+
+# 5.3 DNS 恢复 + 代理连续失败 2 次触发主备切换
+for i in 1 2; do
+  rc=0
+  PATH="${WS_HC}/bin:${PATH}" \
+    SLIPSTREAM_ROOT="$WS_HC" \
+    SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+    SLIPSTREAM_LOCK_DIR="${WS_HC}/locks" \
+    SLIPSTREAM_STATE_FILE="$HC_STATE" \
+    MOCK_DIG_OUT="14.215.177.38" \
+    MOCK_PROXY_HTTP="000" \
+    MOCK_RESTART_LOG="$RESTART_LOG" \
+    MOCK_API_PUT_LOG="$API_PUT_LOG" \
+    bash "${WS_HC}/scripts/healthcheck.sh" >/dev/null 2>&1 || rc=$?
+  assert_eq "1" "$rc" "代理故障第 ${i} 次返回退出码 1"
+done
+assert_contains "$(cat "$API_PUT_LOG")" '{"name":"Auto-Backup"}' "代理达到故障阈值自动切换至 Auto-Backup"
+
+# 5.4 代理恢复后状态清零
+PATH="${WS_HC}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_HC" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_HC}/locks" \
+  SLIPSTREAM_STATE_FILE="$HC_STATE" \
+  MOCK_DIG_OUT="14.215.177.38" \
+  MOCK_PROXY_HTTP="204" \
+  MOCK_RESTART_LOG="$RESTART_LOG" \
+  bash "${WS_HC}/scripts/healthcheck.sh" >/dev/null 2>&1
+assert_contains "$(cat "$HC_STATE")" 'PROXY_FAIL_COUNT=0' "代理恢复后失败计数清零"
+assert_contains "$(cat "$HC_STATE")" 'DNS_LAST_RESTART_TS=0' "DNS 恢复后重启冷却时间戳清零"
+
+echo "=== 6. notify.sh 与 status.sh 测试 ==="
+WS_NT="${TMP_BASE}/ws_notify"
+setup_mock_workspace "$WS_NT"
+cat >> "${WS_NT}/.env" <<'EOF'
+NOTIFY_TYPE=webhook
+WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/test
+EOF
+cat > "${WS_NT}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_NOTIFY_LOG:-/dev/null}"
+if [[ "$*" == *"/version"* ]]; then
+  printf '{"version":"v1.19.34"}'
+elif [[ "$*" == *"/proxies/Proxy"* ]]; then
+  printf '{"now":"Auto-Primary"}'
+fi
+EOF
+chmod +x "${WS_NT}/bin/curl"
+
+cat > "${WS_NT}/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "running"
+EOF
+chmod +x "${WS_NT}/bin/docker"
+
+NOTIFY_LOG="${WS_NT}/notify.log"
+: > "$NOTIFY_LOG"
+PATH="${WS_NT}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_NT" \
+  MOCK_NOTIFY_LOG="$NOTIFY_LOG" \
+  bash "${WS_NT}/scripts/lib/notify.sh" "warning" "测试标题" "测试正文" >/dev/null 2>&1
+assert_contains "$(cat "$NOTIFY_LOG")" '"msg_type":"text"' "notify.sh 自动适配飞书 Webhook JSON 格式"
+
+status_out="$(PATH="${WS_NT}/bin:${PATH}" SLIPSTREAM_ROOT="$WS_NT" SLIPSTREAM_STATE_FILE="$HC_STATE" bash "${WS_NT}/scripts/status.sh" --no-probe)"
+assert_contains "$status_out" 'mihomo 版本 : v1.19.34' "status.sh 展示内核版本"
+assert_contains "$status_out" 'Proxy        -> Auto-Primary' "status.sh 展示当前策略选路"
+
+echo ""
+echo "========================================"
+printf '测试结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"
+echo "========================================"
+
+if [[ "$FAIL_COUNT" -gt 0 ]]; then
+  exit 1
+fi

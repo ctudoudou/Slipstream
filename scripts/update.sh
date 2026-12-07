@@ -308,6 +308,7 @@ reload_core_config() {
 }
 
 refresh_providers_only() {
+  local failed=0
   local -a providers=("primary")
   if [[ -n "${SUB_URL_BACKUP}" ]]; then
     providers+=("backup")
@@ -320,6 +321,7 @@ refresh_providers_only() {
       -H "Authorization: Bearer ${API_SECRET}" || echo "000")"
     if [[ ! "$code" =~ ^2[0-9]{2}$ ]]; then
       log_warn "无感刷新 proxy-provider (${p}) 返回 HTTP ${code}"
+      failed=1
     fi
   done
 
@@ -331,8 +333,29 @@ refresh_providers_only() {
       -H "Authorization: Bearer ${API_SECRET}" || echo "000")"
     if [[ ! "$code" =~ ^2[0-9]{2}$ ]]; then
       log_warn "无感刷新 rule-provider (${r}) 返回 HTTP ${code}"
+      failed=1
     fi
   done
+
+  return "$failed"
+}
+
+dir_has_changes() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  local f base dst_file
+  for f in "${src_dir}"/*; do
+    [[ -e "$f" ]] || continue
+    base="$(basename "$f")"
+    dst_file="${dst_dir}/${base}"
+    if [[ ! -f "$dst_file" ]]; then
+      return 0
+    fi
+    if [[ "$(file_sha256 "$f")" != "$(file_sha256 "$dst_file")" ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 sync_dir_files() {
@@ -406,6 +429,12 @@ main() {
   fi
   log_info "mihomo 配置预检通过。"
 
+  local assets_changed=0
+  if dir_has_changes "${staging_dir}/providers" "${runtime_dir}/providers" || \
+     dir_has_changes "${staging_dir}/ruleset" "${runtime_dir}/ruleset"; then
+    assets_changed=1
+  fi
+
   sync_dir_files "${staging_dir}/providers" "${runtime_dir}/providers"
   sync_dir_files "${staging_dir}/ruleset" "${runtime_dir}/ruleset"
 
@@ -457,9 +486,29 @@ main() {
     fi
     log_info "配置热重载成功。"
   else
-    log_info "config.yaml 未发生变化，无感刷新订阅与规则集..."
-    refresh_providers_only
-    log_info "订阅与规则集无感刷新完成。"
+    if [[ "$assets_changed" -eq 0 ]]; then
+      log_info "config.yaml 与订阅/规则集均未发生变化，跳过热重载。"
+    elif [[ -n "${SUB_FETCH_PROXY}" ]]; then
+      log_info "检测到资产变更且配置了外部 SUB_FETCH_PROXY，通过 API 重载以加载本地最新缓存..."
+      if ! reload_core_config; then
+        log_error "API 重载加载最新资产失败。"
+        send_notify "warning" "Slipstream 资产重载失败" "订阅/规则集已更新至磁盘，但触发 mihomo 重载失败，请检查容器状态。"
+        exit 1
+      fi
+      log_info "最新订阅与规则集已重载生效。"
+    else
+      log_info "config.yaml 未发生变化，无感刷新订阅与规则集..."
+      if ! refresh_providers_only; then
+        log_warn "部分 provider 远端无感刷新失败，尝试通过 API 重载以应用已拉取的本地缓存..."
+        if reload_core_config; then
+          log_info "已通过 API 重载应用最新本地缓存。"
+        else
+          log_warn "API 兜底重载也未成功，请留意容器状态。"
+        fi
+      else
+        log_info "订阅与规则集无感刷新完成。"
+      fi
+    fi
   fi
 }
 

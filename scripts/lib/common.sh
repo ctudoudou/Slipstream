@@ -67,6 +67,7 @@ load_env() {
   : "${SUB_FETCH_PROXY:=}"
   : "${RULESET_BASE:=https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo}"
   : "${HEALTH_FAIL_THRESHOLD:=3}"
+  : "${HEALTH_RESTART_COOLDOWN:=600}"
   : "${NOTIFY_TYPE:=none}"
   : "${SUB_URL_BACKUP:=}"
   : "${TG_BOT_TOKEN:=}"
@@ -80,7 +81,7 @@ load_env() {
   RULESET_BASE="${RULESET_BASE%/}"
 
   export IPV6_ENABLE SUB_FETCH_MODE SUB_FETCH_PROXY RULESET_BASE
-  export HEALTH_FAIL_THRESHOLD NOTIFY_TYPE SUB_URL_BACKUP
+  export HEALTH_FAIL_THRESHOLD HEALTH_RESTART_COOLDOWN NOTIFY_TYPE SUB_URL_BACKUP
   export TG_BOT_TOKEN TG_CHAT_ID BARK_URL WEBHOOK_URL
   export VM_STATIC_IP VM_GATEWAY VM_HOST_DNS
 }
@@ -156,6 +157,9 @@ validate_env() {
   if [[ -z "${API_SECRET:-}" || "${API_SECRET}" == change_me* ]]; then
     log_error "环境变量 API_SECRET 未设置或仍为默认值，请改为强随机字符串。"
     errors=$((errors + 1))
+  elif [[ "${API_SECRET}" == *\"* || "${API_SECRET}" == *\\* || "${API_SECRET}" =~ [[:space:]] ]]; then
+    log_error "环境变量 API_SECRET 不能包含双引号、反斜杠或空白字符。"
+    errors=$((errors + 1))
   fi
 
   if ! is_valid_port "${MIXED_PORT:-}"; then
@@ -208,6 +212,10 @@ validate_env() {
 
   if [[ ! "${HEALTH_FAIL_THRESHOLD}" =~ ^[0-9]+$ || "${HEALTH_FAIL_THRESHOLD}" -lt 1 ]]; then
     log_error "环境变量 HEALTH_FAIL_THRESHOLD 必须为正整数（当前: ${HEALTH_FAIL_THRESHOLD}）。"
+    errors=$((errors + 1))
+  fi
+  if [[ ! "${HEALTH_RESTART_COOLDOWN}" =~ ^[0-9]+$ ]]; then
+    log_error "环境变量 HEALTH_RESTART_COOLDOWN 必须为非负整数（当前: ${HEALTH_RESTART_COOLDOWN}）。"
     errors=$((errors + 1))
   fi
 

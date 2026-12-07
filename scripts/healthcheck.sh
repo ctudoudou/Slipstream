@@ -9,6 +9,7 @@ source "${SCRIPT_DIR}/lib/notify.sh"
 
 DNS_FAIL_COUNT=0
 DNS_ALERTED=0
+DNS_LAST_RESTART_TS=0
 PROXY_FAIL_COUNT=0
 PROXY_ALERTED=0
 STATE_FILE=""
@@ -34,6 +35,7 @@ load_state() {
     case "$key" in
       DNS_FAIL_COUNT) DNS_FAIL_COUNT="$val" ;;
       DNS_ALERTED) DNS_ALERTED="$val" ;;
+      DNS_LAST_RESTART_TS) DNS_LAST_RESTART_TS="$val" ;;
       PROXY_FAIL_COUNT) PROXY_FAIL_COUNT="$val" ;;
       PROXY_ALERTED) PROXY_ALERTED="$val" ;;
     esac
@@ -45,6 +47,7 @@ save_state() {
   cat > "$tmp_state" <<EOF
 DNS_FAIL_COUNT=${DNS_FAIL_COUNT}
 DNS_ALERTED=${DNS_ALERTED}
+DNS_LAST_RESTART_TS=${DNS_LAST_RESTART_TS}
 PROXY_FAIL_COUNT=${PROXY_FAIL_COUNT}
 PROXY_ALERTED=${PROXY_ALERTED}
 EOF
@@ -146,17 +149,33 @@ main() {
     fi
     DNS_FAIL_COUNT=0
     DNS_ALERTED=0
+    DNS_LAST_RESTART_TS=0
   else
     DNS_FAIL_COUNT=$((DNS_FAIL_COUNT + 1))
     log_warn "本地 DNS 拨测失败 (连续第 ${DNS_FAIL_COUNT} 次)。"
 
     local core_action="容器运行中，等待下次复检"
+    local now_ts cooldown elapsed_since_restart
+    now_ts="$(date +%s)"
+    cooldown="${HEALTH_RESTART_COOLDOWN:-600}"
+    if [[ ! "$cooldown" =~ ^[0-9]+$ ]]; then
+      cooldown=600
+    fi
+    elapsed_since_restart=$((now_ts - DNS_LAST_RESTART_TS))
+
     if ! is_core_running || [[ "$DNS_FAIL_COUNT" -ge 2 ]]; then
-      log_warn "检测到 slipstream-core 异常或连续 DNS 失败，正在尝试重启容器..."
-      if docker_compose restart slipstream-core >/dev/null 2>&1; then
-        core_action="已执行 docker compose restart slipstream-core"
+      if [[ "$DNS_LAST_RESTART_TS" -eq 0 || "$elapsed_since_restart" -ge "$cooldown" ]]; then
+        log_warn "检测到 slipstream-core 异常或连续 DNS 失败，正在尝试重启容器..."
+        DNS_LAST_RESTART_TS="$now_ts"
+        if docker_compose restart slipstream-core >/dev/null 2>&1; then
+          core_action="已执行 docker compose restart slipstream-core"
+        else
+          core_action="尝试重启 slipstream-core 失败"
+        fi
       else
-        core_action="尝试重启 slipstream-core 失败"
+        local remain=$((cooldown - elapsed_since_restart))
+        log_warn "距离上次重启仅过去 ${elapsed_since_restart}s，处于冷却期内（剩余 ${remain}s），跳过重复重启。"
+        core_action="重启冷却中（剩余 ${remain}s）"
       fi
     fi
 
