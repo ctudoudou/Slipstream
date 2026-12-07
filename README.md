@@ -117,7 +117,13 @@ sudo reboot
 
 如果目标 Debian VM 位于中国大陆纯直连网络（无法直连 Docker Hub / GHCR / GitHub），可在任意可访问外网的电脑（macOS / Linux）上先打一个自带离线镜像与规则集的 zip 包，再上传至 VM 解压部署：
 
-### 1. 在有外网环境的电脑打包
+### 1. 获取离线部署 zip 包（两种方式任选）
+
+- **方式 A（推荐）：直接从 GitHub Releases 下载**
+  - 在仓库页面进入 **Releases**，下载对应架构的 `slipstream-bundle-amd64.zip`（或 `arm64`）及 `SHA256SUMS.txt`；
+  - 推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）或在 GitHub Actions 手动运行 **Build & Publish Offline Release** 即可自动云端打包并更新 Release。
+
+- **方式 B：在本地有外网环境的电脑自行打包**
 
 ```bash
 # 默认按 linux/amd64 拉取镜像并下载 6 个 .mrs 规则集，输出到 dist/slipstream-bundle-amd64.zip
