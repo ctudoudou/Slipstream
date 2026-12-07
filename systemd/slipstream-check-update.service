@@ -1,0 +1,14 @@
+[Unit]
+Description=Slipstream Automatic Release Update Check
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__SLIPSTREAM_ROOT__
+ExecStart=__SLIPSTREAM_ROOT__/scripts/check-update.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

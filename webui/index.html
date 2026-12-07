@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slipstream 管理控制台</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --text: #f1f5f9; --muted: #94a3b8; --primary: #3b82f6;
+    --primary-hover: #2563eb; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
+  h1 { margin: 0; font-size: 1.35rem; display: flex; align-items: center; gap: 10px; }
+  .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: #1d4ed8; color: #dbeafe; }
+  .badge.ok { background: #166534; color: #dcfce7; }
+  .badge.warn { background: #92400e; color: #fef3c7; }
+  .badge.err { background: #991b1b; color: #fee2e2; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 1.05rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .stat { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .stat .label { font-size: 0.78rem; color: var(--muted); }
+  .stat .val { font-size: 0.98rem; font-weight: 600; margin-top: 4px; word-break: break-all; }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; padding: 9px 11px; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 0.9rem; font-family: inherit; }
+  textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 150px; resize: vertical; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; align-items: center; }
+  button, a.btn { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 1px solid transparent; background: var(--primary); color: #fff; font-size: 0.88rem; cursor: pointer; text-decoration: none; }
+  button:hover, a.btn:hover { background: var(--primary-hover); }
+  button.sec, a.btn.sec { background: transparent; border-color: var(--border); color: var(--text); }
+  button.sec:hover, a.btn.sec:hover { background: #334155; }
+  button.warn { background: #b45309; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  .tab { padding: 7px 14px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); color: var(--muted); cursor: pointer; font-size: 0.88rem; }
+  .tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .hidden { display: none !important; }
+  pre.log { background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 0.8rem; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; margin: 12px 0 0; }
+  .backup-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--border); gap: 10px; }
+  .backup-item:last-child { border-bottom: none; }
+  .hint { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+  #loginBox { max-width: 420px; margin: 80px auto; }
+  .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.88rem; border: 1px solid; }
+  .banner.warn { background: rgba(245,158,11,0.12); border-color: var(--warn); color: #fde68a; }
+  .banner.info { background: rgba(59,130,246,0.12); border-color: var(--primary); color: #bfdbfe; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="loginBox" class="card hidden">
+    <h2>登录 Slipstream 管理控制台</h2>
+    <p class="hint">请输入 <code>.env</code> 中的 <code>API_SECRET</code>（由 <code>setup.sh</code> 自动生成或手动设置）。</p>
+    <label for="secretInput">API_SECRET</label>
+    <input id="secretInput" type="password" placeholder="粘贴 API_SECRET">
+    <div class="row">
+      <button id="loginBtn">登录</button>
+    </div>
+    <p id="loginErr" class="hint" style="color:var(--err)"></p>
+  </div>
+
+  <div id="app" class="hidden">
+    <header>
+      <h1>Slipstream <span id="verBadge" class="badge">v-</span></h1>
+      <div class="row" style="margin:0">
+        <a id="metacubexdLink" class="btn sec" target="_blank" rel="noopener">打开 metacubexd 面板</a>
+        <button id="refreshBtn" class="sec">刷新状态</button>
+        <button id="logoutBtn" class="sec">退出</button>
+      </div>
+    </header>
+
+    <div id="standbyBanner" class="banner warn hidden">
+      当前尚未配置机场订阅链接，系统处于<strong>待配置直连模式</strong>。请在下方「机场订阅」中填写主订阅链接并点击「保存并生效」。
+    </div>
+    <div id="updateBanner" class="banner info hidden"></div>
+
+    <div class="tabs">
+      <div class="tab active" data-tab="overview">状态总览</div>
+      <div class="tab" data-tab="sub">机场订阅</div>
+      <div class="tab" data-tab="rules">自定义规则</div>
+      <div class="tab" data-tab="notify">告警与巡检</div>
+      <div class="tab" data-tab="backups">备份与回滚</div>
+    </div>
+
+    <section id="tab-overview" class="card">
+      <h2>运行状态</h2>
+      <div class="grid" id="statusGrid"></div>
+      <div class="row">
+        <button id="btnUpdateNow">立即同步订阅与规则集</button>
+        <button id="btnForceReload" class="sec">强制重载配置</button>
+        <button id="btnCheckUpdate" class="sec">检查版本更新</button>
+      </div>
+    </section>
+
+    <section id="tab-sub" class="card hidden">
+      <h2>机场订阅与拉取策略</h2>
+      <label for="SUB_URL_PRIMARY">主机场订阅链接 (SUB_URL_PRIMARY)</label>
+      <input id="SUB_URL_PRIMARY" type="url" placeholder="https://example.com/sub/primary">
+      <label for="SUB_URL_BACKUP">备用机场订阅链接 (SUB_URL_BACKUP，可选，填写后自动启用主备自愈)</label>
+      <input id="SUB_URL_BACKUP" type="url" placeholder="留空则仅使用主订阅">
+      <div class="grid">
+        <div>
+          <label for="SUB_FETCH_MODE">拉取模式 (SUB_FETCH_MODE)</label>
+          <select id="SUB_FETCH_MODE">
+            <option value="auto">auto（先直连，失败自动走代理）</option>
+            <option value="direct">direct（仅直连）</option>
+            <option value="proxy">proxy（仅经外部代理）</option>
+          </select>
+        </div>
+        <div>
+          <label for="IPV6_ENABLE">IPv6 支持 (IPV6_ENABLE)</label>
+          <select id="IPV6_ENABLE">
+            <option value="false">false（推荐默认关闭）</option>
+            <option value="true">true</option>
+          </select>
+        </div>
+      </div>
+      <label for="SUB_FETCH_PROXY">外部拉取代理 (SUB_FETCH_PROXY，可选)</label>
+      <input id="SUB_FETCH_PROXY" type="text" placeholder="例如 http://192.168.1.10:7890，留空则自动使用本机代理">
+      <label for="RULESET_BASE">规则集下载前缀 (RULESET_BASE)</label>
+      <input id="RULESET_BASE" type="url">
+      <div class="row">
+        <button id="btnSaveSub">保存并生效（预检 + 热重载）</button>
+        <button id="btnSaveSubOnly" class="sec">仅保存到 .env</button>
+      </div>
+    </section>
+
+    <section id="tab-rules" class="card hidden">
+      <h2>自定义例外规则 (config/custom-rules.yaml)</h2>
+      <p class="hint">每行一条以 <code>- </code> 开头，自动注入到规则最高优先级。可用策略：<code>DIRECT</code> / <code>Proxy</code> / <code>AI</code> / <code>REJECT</code>。</p>
+      <textarea id="customRulesText"></textarea>
+      <div class="row">
+        <button id="btnSaveRules">保存并快速生效（跳过远端拉取）</button>
+      </div>
+    </section>
+
+    <section id="tab-notify" class="card hidden">
+      <h2>告警通知与自动巡检</h2>
+      <div class="grid">
+        <div>
+          <label for="NOTIFY_TYPE">告警渠道 (NOTIFY_TYPE)</label>
+          <select id="NOTIFY_TYPE">
+            <option value="none">none（关闭推送）</option>
+            <option value="bark">bark</option>
+            <option value="webhook">webhook（飞书/企微/钉钉/通用）</option>
+            <option value="telegram">telegram</option>
+          </select>
+        </div>
+        <div>
+          <label for="HEALTH_FAIL_THRESHOLD">代理故障切换阈值 (次)</label>
+          <input id="HEALTH_FAIL_THRESHOLD" type="number" min="1">
+        </div>
+        <div>
+          <label for="HEALTH_RESTART_COOLDOWN">DNS 异常重启冷却 (秒)</label>
+          <input id="HEALTH_RESTART_COOLDOWN" type="number" min="0">
+        </div>
+      </div>
+      <label for="BARK_URL">Bark URL</label>
+      <input id="BARK_URL" type="url" placeholder="https://api.day.app/<device_key>">
+      <label for="WEBHOOK_URL">Webhook URL（自动识别飞书 / 企业微信 / 钉钉）</label>
+      <input id="WEBHOOK_URL" type="url">
+      <div class="grid">
+        <div>
+          <label for="TG_BOT_TOKEN">Telegram Bot Token</label>
+          <input id="TG_BOT_TOKEN" type="text">
+        </div>
+        <div>
+          <label for="TG_CHAT_ID">Telegram Chat ID</label>
+          <input id="TG_CHAT_ID" type="text">
+        </div>
+      </div>
+      <label for="UPDATE_CHECK_REPO">自动更新检查仓库 (GitHub owner/repo)</label>
+      <input id="UPDATE_CHECK_REPO" type="text">
+      <div class="row">
+        <button id="btnSaveNotify">保存设置</button>
+        <button id="btnTestNotify" class="sec">发送测试告警</button>
+      </div>
+    </section>
+
+    <section id="tab-backups" class="card hidden">
+      <h2>历史配置备份与一键回滚</h2>
+      <p class="hint">每次配置变更会自动保留最近 5 份备份，回滚前会先通过 <code>mihomo -t</code> 预检。</p>
+      <div id="backupList"></div>
+    </section>
+
+    <section id="logCard" class="card hidden">
+      <h2>执行日志</h2>
+      <pre id="outputLog" class="log"></pre>
+    </section>
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = 'slipstream_api_secret';
+const $ = id => document.getElementById(id);
+
+function getSecret() { return localStorage.getItem(STORAGE_KEY) || ''; }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Authorization': 'Bearer ' + getSecret() }, opts.headers || {});
+  if (opts.body && typeof opts.body === 'object') {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401) {
+    showLogin('鉴权失败或密钥已更新，请重新输入 API_SECRET');
+    throw new Error('Unauthorized');
+  }
+  return { ok: resp.ok, status: resp.status, data };
+}
+
+function showLog(text) {
+  $('logCard').classList.remove('hidden');
+  $('outputLog').textContent = text || '(无输出)';
+}
+
+function showLogin(msg = '') {
+  $('app').classList.add('hidden');
+  $('loginBox').classList.remove('hidden');
+  $('loginErr').textContent = msg;
+}
+
+function showApp() {
+  $('loginBox').classList.add('hidden');
+  $('app').classList.remove('hidden');
+}
+
+function setBusy(btn, busy) {
+  if (!btn) return;
+  btn.disabled = busy;
+}
+
+async function loadStatus() {
+  const res = await api('/api/status');
+  if (!res.ok) return;
+  const s = res.data;
+  $('verBadge').textContent = 'v' + (s.version || '-');
+  $('metacubexdLink').href = location.protocol + '//' + location.hostname + ':' + s.webui_port;
+
+  $('standbyBanner').classList.toggle('hidden', !!s.subscription_configured);
+
+  const upd = s.update_status;
+  if (upd && (upd.slipstream_has_update || upd.mihomo_has_update)) {
+    const parts = [];
+    if (upd.slipstream_has_update) parts.push(`Slipstream 发现新版本 ${upd.slipstream_latest}（当前 v${upd.slipstream_current}）`);
+    if (upd.mihomo_has_update) parts.push(`mihomo 发现新版本 ${upd.mihomo_latest}（当前 ${upd.mihomo_current}）`);
+    $('updateBanner').textContent = parts.join(' ｜ ') + (upd.checked_at ? `（检查时间：${upd.checked_at}）` : '');
+    $('updateBanner').classList.remove('hidden');
+  } else {
+    $('updateBanner').classList.add('hidden');
+  }
+
+  const core = s.containers['slipstream-core'] || {};
+  const ui = s.containers['slipstream-ui'] || {};
+  const groupsStr = Object.keys(s.groups || {}).map(k => `${k}: ${s.groups[k]}`).join(' | ') || '待配置/离线';
+  const stats = [
+    ['slipstream-core', `${core.status || '-'} (${core.health || '-'})`],
+    ['slipstream-ui', `${ui.status || '-'}`],
+    ['mihomo 内核版本', s.mihomo_version || '-'],
+    ['当前策略选路', groupsStr],
+    ['最近更新检查', upd ? (upd.checked_at || '-') : '尚未检查'],
+    ['历史配置备份', `${(s.backups || []).length} 份`]
+  ];
+  $('statusGrid').innerHTML = stats.map(([l, v]) =>
+    `<div class="stat"><div class="label">${l}</div><div class="val">${escapeHtml(v)}</div></div>`
+  ).join('');
+
+  const bList = s.backups || [];
+  if (!bList.length) {
+    $('backupList').innerHTML = '<p class="hint">暂无历史备份文件。</p>';
+  } else {
+    $('backupList').innerHTML = bList.map(b =>
+      `<div class="backup-item">
+        <span><strong>[${b.index}]</strong> ${escapeHtml(b.name)} <span class="hint">(${b.size} B)</span></span>
+        <button class="warn" onclick="doRollback('${escapeHtml(b.name)}', this)">回滚至此版本</button>
+      </div>`
+    ).join('');
+  }
+}
+
+async function loadConfig() {
+  const res = await api('/api/config');
+  if (!res.ok) return;
+  const cfg = res.data.config || {};
+  for (const [k, v] of Object.entries(cfg)) {
+    const el = $(k);
+    if (el) el.value = v;
+  }
+  $('customRulesText').value = res.data.custom_rules || '';
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function saveFields(keys, apply, skipFetch, btn) {
+  setBusy(btn, true);
+  showLog('正在保存并执行校验，请稍候...');
+  try {
+    const config = {};
+    keys.forEach(k => { if ($(k)) config[k] = $(k).value; });
+    const res = await api('/api/config', { method: 'PUT', body: { config, apply, skip_fetch: skipFetch } });
+    showLog(res.data.output || res.data.error || (res.ok ? '操作成功' : '操作失败'));
+    if (res.ok) await loadStatus();
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+window.doRollback = async function(name, btn) {
+  if (!confirm(`确认回滚配置至 ${name} 并执行热重载？`)) return;
+  setBusy(btn, true);
+  showLog(`正在预检并回滚至 ${name}...`);
+  try {
+    const res = await api('/api/actions/rollback', { method: 'POST', body: { target: name } });
+    showLog(res.data.output || res.data.error || '完成');
+    if (res.ok) await loadStatus();
+  } finally {
+    setBusy(btn, false);
+  }
+};
+
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    const name = tab.dataset.tab;
+    ['overview', 'sub', 'rules', 'notify', 'backups'].forEach(sec => {
+      $('tab-' + sec).classList.toggle('hidden', sec !== name);
+    });
+  });
+});
+
+$('loginBtn').onclick = async () => {
+  const val = $('secretInput').value.trim();
+  if (!val) { $('loginErr').textContent = '请输入 API_SECRET'; return; }
+  localStorage.setItem(STORAGE_KEY, val);
+  try {
+    const res = await api('/api/auth/check');
+    if (res.ok) { showApp(); await Promise.all([loadStatus(), loadConfig()]); }
+  } catch (_) {}
+};
+$('logoutBtn').onclick = () => { localStorage.removeItem(STORAGE_KEY); showLogin(); };
+$('refreshBtn').onclick = () => Promise.all([loadStatus(), loadConfig()]);
+
+$('btnSaveSub').onclick = () => saveFields(
+  ['SUB_URL_PRIMARY','SUB_URL_BACKUP','SUB_FETCH_MODE','SUB_FETCH_PROXY','RULESET_BASE','IPV6_ENABLE'],
+  true, false, $('btnSaveSub')
+);
+$('btnSaveSubOnly').onclick = () => saveFields(
+  ['SUB_URL_PRIMARY','SUB_URL_BACKUP','SUB_FETCH_MODE','SUB_FETCH_PROXY','RULESET_BASE','IPV6_ENABLE'],
+  false, false, $('btnSaveSubOnly')
+);
+$('btnSaveRules').onclick = async () => {
+  setBusy($('btnSaveRules'), true);
+  showLog('正在保存自定义规则并执行预检重载...');
+  try {
+    const res = await api('/api/config', {
+      method: 'PUT',
+      body: { custom_rules: $('customRulesText').value, apply: true, skip_fetch: true }
+    });
+    showLog(res.data.output || res.data.error || '完成');
+    if (res.ok) await loadStatus();
+  } finally { setBusy($('btnSaveRules'), false); }
+};
+$('btnSaveNotify').onclick = () => saveFields(
+  ['NOTIFY_TYPE','HEALTH_FAIL_THRESHOLD','HEALTH_RESTART_COOLDOWN','BARK_URL','WEBHOOK_URL','TG_BOT_TOKEN','TG_CHAT_ID','UPDATE_CHECK_REPO'],
+  false, false, $('btnSaveNotify')
+);
+$('btnTestNotify').onclick = async () => {
+  setBusy($('btnTestNotify'), true);
+  try {
+    const res = await api('/api/actions/test-notify', { method: 'POST', body: {} });
+    showLog(res.data.output || (res.ok ? '已发送测试告警' : '发送失败'));
+  } finally { setBusy($('btnTestNotify'), false); }
+};
+$('btnUpdateNow').onclick = async () => {
+  setBusy($('btnUpdateNow'), true);
+  showLog('正在同步订阅与规则集...');
+  try {
+    const res = await api('/api/actions/update', { method: 'POST', body: {} });
+    showLog(res.data.output || res.data.error || '完成');
+    if (res.ok) await loadStatus();
+  } finally { setBusy($('btnUpdateNow'), false); }
+};
+$('btnForceReload').onclick = async () => {
+  setBusy($('btnForceReload'), true);
+  showLog('正在强制重载配置...');
+  try {
+    const res = await api('/api/actions/update', { method: 'POST', body: { force: true } });
+    showLog(res.data.output || res.data.error || '完成');
+    if (res.ok) await loadStatus();
+  } finally { setBusy($('btnForceReload'), false); }
+};
+$('btnCheckUpdate').onclick = async () => {
+  setBusy($('btnCheckUpdate'), true);
+  showLog('正在检查 Slipstream 与 mihomo 最新版本...');
+  try {
+    const res = await api('/api/actions/check-update', { method: 'POST', body: {} });
+    showLog(res.data.output || res.data.error || '检查完成');
+    await loadStatus();
+  } finally { setBusy($('btnCheckUpdate'), false); }
+};
+
+(async () => {
+  if (!getSecret()) { showLogin(); return; }
+  try {
+    const res = await api('/api/auth/check');
+    if (res.ok) { showApp(); await Promise.all([loadStatus(), loadConfig()]); }
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>

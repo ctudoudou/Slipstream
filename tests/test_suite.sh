@@ -436,8 +436,10 @@ setup_mock_workspace "$WS_PACK"
 cp -f "${REPO_ROOT}/.env.example" "${WS_PACK}/"
 cp -f "${REPO_ROOT}/.gitignore" "${WS_PACK}/"
 cp -f "${REPO_ROOT}/README.md" "${WS_PACK}/"
-mkdir -p "${WS_PACK}/systemd" "${WS_PACK}/tests"
+cp -f "${REPO_ROOT}/VERSION" "${WS_PACK}/"
+mkdir -p "${WS_PACK}/systemd" "${WS_PACK}/tests" "${WS_PACK}/webui"
 cp -f "${REPO_ROOT}/systemd/"* "${WS_PACK}/systemd/"
+cp -f "${REPO_ROOT}/webui/"* "${WS_PACK}/webui/"
 
 cat > "${WS_PACK}/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -510,6 +512,85 @@ mkdir -p "${BUNDLE_DIR}/runtime/providers" "${BUNDLE_DIR}/runtime/ruleset" "${BU
 assert_contains "$(cat "$LOAD_DOCKER_LOG")" "load -i ${BUNDLE_DIR}/offline/images/slipstream-images.tar.gz" "init-vm.sh 自动 docker load 离线镜像"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/ruleset/cn.mrs" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线规则集到 runtime"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/providers/primary.yaml" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线主订阅到 runtime"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/webui/server.py" ]] && echo 1 || echo 0 )" "zip 内包含 Web 管理控制台"
+
+echo "=== 8. 无订阅待配置模式、setup.sh、check-update.sh 与 Web 控制台测试 ==="
+WS_SETUP="${TMP_BASE}/ws_setup"
+mkdir -p "${WS_SETUP}/config" "${WS_SETUP}/scripts/lib" "${WS_SETUP}/runtime/ruleset" "${WS_SETUP}/runtime/providers" "${WS_SETUP}/runtime/backups" "${WS_SETUP}/locks" "${WS_SETUP}/bin"
+cp -f "${REPO_ROOT}/.env.example" "${WS_SETUP}/"
+cp -f "${REPO_ROOT}/VERSION" "${WS_SETUP}/"
+cp -f "${REPO_ROOT}/config/"* "${WS_SETUP}/config/"
+cp -f "${REPO_ROOT}/scripts/"*.sh "${WS_SETUP}/scripts/"
+cp -f "${REPO_ROOT}/scripts/lib/"*.sh "${WS_SETUP}/scripts/lib/"
+cp -f "${WS_UPD}/bin/flock" "${WS_SETUP}/bin/"
+cp -f "${WS_UPD}/bin/docker" "${WS_SETUP}/bin/"
+for f in private.mrs cn.mrs ai.mrs geolocation-not-cn.mrs private-ip.mrs cn-ip.mrs; do
+  printf '0123456789abcdef0123456789abcdef' > "${WS_SETUP}/runtime/ruleset/${f}"
+done
+
+# 8.1 setup.sh 免 vim 创建 .env 并自动生成随机密钥（不填订阅）
+SLIPSTREAM_ROOT="$WS_SETUP" bash "${WS_SETUP}/scripts/setup.sh" \
+  --ip 192.168.50.2/24 \
+  --gateway 192.168.50.1 \
+  --set ADMIN_PORT=8088 \
+  --yes >/dev/null 2>&1
+
+env_created="$(cat "${WS_SETUP}/.env")"
+assert_contains "$env_created" 'VM_STATIC_IP=192.168.50.2/24' "setup.sh 写入静态 IP"
+assert_contains "$env_created" 'ADMIN_PORT=8088' "setup.sh 支持 --set 任意键值"
+assert_not_contains "$env_created" 'API_SECRET=change_me' "setup.sh 自动替换默认 API_SECRET"
+
+# 8.2 无订阅待配置直连模式渲染 config.yaml
+PATH="${WS_SETUP}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_SETUP" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_SETUP}/locks" \
+  bash "${WS_SETUP}/scripts/update.sh" --init --skip-fetch >/dev/null 2>&1
+
+standby_cfg="$(cat "${WS_SETUP}/runtime/config.yaml")"
+assert_contains "$standby_cfg" 'proxies: [DIRECT]' "无订阅待配置模式渲染直连 Proxy 组"
+assert_not_contains "$standby_cfg" 'proxy-providers:' "无订阅待配置模式不包含 proxy-providers"
+
+# 8.3 check-update.sh 检查新版本与状态落盘
+cat > "${WS_SETUP}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"MetaCubeX/mihomo"* ]]; then
+  printf '{"tag_name":"v1.20.0","html_url":"https://github.com/MetaCubeX/mihomo/releases/tag/v1.20.0"}'
+else
+  printf '{"tag_name":"v1.2.0","html_url":"https://github.com/ctudoudou/Slipstream/releases/tag/v1.2.0"}'
+fi
+EOF
+chmod +x "${WS_SETUP}/bin/curl"
+
+UPD_STATE="${WS_SETUP}/update_status.json"
+upd_out="$(PATH="${WS_SETUP}/bin:${PATH}" SLIPSTREAM_ROOT="$WS_SETUP" SLIPSTREAM_UPDATE_STATE_FILE="$UPD_STATE" bash "${WS_SETUP}/scripts/check-update.sh" --no-notify)"
+assert_contains "$upd_out" '最新 v1.2.0 | 有更新=true' "check-update.sh 识别 Slipstream 新版本"
+assert_contains "$upd_out" '最新 v1.20.0 | 有更新=true' "check-update.sh 识别 mihomo 新版本"
+assert_eq "true" "$(jq -r '.slipstream_has_update' "$UPD_STATE")" "check-update.sh 持久化更新状态 JSON"
+
+# 8.4 webui/server.py 语法与核心配置读写校验测试
+if command -v python3 >/dev/null 2>&1; then
+  python3 -m py_compile "${REPO_ROOT}/webui/server.py"
+  pass "python3 -m py_compile webui/server.py"
+
+  SLIPSTREAM_ROOT="$WS_SETUP" python3 - <<PYEOF
+import os, sys
+sys.path.insert(0, "${REPO_ROOT}/webui")
+import server
+
+errs_bad = server.validate_config_payload({"SUB_URL_PRIMARY": "ftp://bad", "SUB_FETCH_MODE": "auto", "IPV6_ENABLE": "false", "NOTIFY_TYPE": "none"})
+assert len(errs_bad) > 0, "should reject non-http sub url"
+
+errs_ok = server.validate_config_payload({"SUB_URL_PRIMARY": "https://airport.example/sub", "SUB_FETCH_MODE": "auto", "IPV6_ENABLE": "false", "NOTIFY_TYPE": "none"})
+assert len(errs_ok) == 0, f"unexpected errors: {errs_ok}"
+
+server.write_env_updates({"SUB_URL_PRIMARY": "https://airport.example/sub"})
+reloaded = server.read_env_dict()
+assert reloaded["SUB_URL_PRIMARY"] == "https://airport.example/sub", "env update persisted"
+assert server.read_version() == "1.0.0", "version read correctly"
+PYEOF
+  pass "webui/server.py 配置校验、原子写入与版本读取全部通过"
+fi
 
 echo ""
 echo "========================================"

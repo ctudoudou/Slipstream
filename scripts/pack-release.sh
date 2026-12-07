@@ -154,20 +154,23 @@ main() {
   trap _cleanup_pack EXIT
 
   local bundle_root="${_PACK_TMP_DIR}/slipstream"
-  mkdir -p "${bundle_root}/config" "${bundle_root}/scripts/lib" "${bundle_root}/systemd" "${bundle_root}/tests" "${bundle_root}/runtime" "${bundle_root}/offline"
+  mkdir -p "${bundle_root}/config" "${bundle_root}/scripts/lib" "${bundle_root}/systemd" "${bundle_root}/webui" "${bundle_root}/tests" "${bundle_root}/runtime" "${bundle_root}/offline"
 
   log_info "复制项目文件（排除 .env / .git / runtime 运行时数据）..."
   cp -f "${SLIPSTREAM_ROOT}/.env.example" "${bundle_root}/"
   cp -f "${SLIPSTREAM_ROOT}/.gitignore" "${bundle_root}/"
   cp -f "${SLIPSTREAM_ROOT}/docker-compose.yml" "${bundle_root}/"
+  [[ -f "${SLIPSTREAM_ROOT}/VERSION" ]] && cp -f "${SLIPSTREAM_ROOT}/VERSION" "${bundle_root}/"
   [[ -f "${SLIPSTREAM_ROOT}/README.md" ]] && cp -f "${SLIPSTREAM_ROOT}/README.md" "${bundle_root}/"
   cp -f "${SLIPSTREAM_ROOT}/config/"* "${bundle_root}/config/"
   cp -f "${SLIPSTREAM_ROOT}/scripts/"*.sh "${bundle_root}/scripts/"
   cp -f "${SLIPSTREAM_ROOT}/scripts/lib/"*.sh "${bundle_root}/scripts/lib/"
   cp -f "${SLIPSTREAM_ROOT}/systemd/"* "${bundle_root}/systemd/"
+  [[ -d "${SLIPSTREAM_ROOT}/webui" ]] && cp -f "${SLIPSTREAM_ROOT}/webui/"* "${bundle_root}/webui/"
   [[ -d "${SLIPSTREAM_ROOT}/tests" ]] && cp -f "${SLIPSTREAM_ROOT}/tests/"*.sh "${bundle_root}/tests/" 2>/dev/null || true
 
   chmod +x "${bundle_root}/scripts/"*.sh "${bundle_root}/scripts/lib/"*.sh
+  chmod +x "${bundle_root}/webui/server.py" 2>/dev/null || true
   chmod +x "${bundle_root}/tests/"*.sh 2>/dev/null || true
 
   if [[ "$SKIP_IMAGES" -eq 0 ]]; then

@@ -129,17 +129,42 @@ show_health_state() {
 }
 
 show_timers() {
-  print_section "systemd 定时任务"
+  print_section "systemd 服务与定时任务"
   if ! command -v systemctl >/dev/null 2>&1; then
     echo "  当前环境未检测到 systemctl"
     return 0
   fi
 
   local t active
-  for t in slipstream-health.timer slipstream-update.timer; do
+  for t in slipstream-admin.service slipstream-health.timer slipstream-update.timer slipstream-check-update.timer; do
     active="$(systemctl is-active "$t" 2>/dev/null || echo "inactive")"
-    printf '  %-28s %s\n' "$t" "$active"
+    printf '  %-34s %s\n' "$t" "$active"
   done
+}
+
+show_update_status() {
+  print_section "版本与更新检查"
+  local cur_ver="0.0.0"
+  [[ -f "${SLIPSTREAM_ROOT}/VERSION" ]] && cur_ver="$(tr -d '[:space:]' < "${SLIPSTREAM_ROOT}/VERSION")"
+  printf '  当前版本         : v%s\n' "$cur_ver"
+
+  local ufile="${SLIPSTREAM_UPDATE_STATE_FILE:-/run/slipstream/update_status.json}"
+  if [[ ! -f "$ufile" && -f /tmp/slipstream_update_status.json ]]; then
+    ufile="/tmp/slipstream_update_status.json"
+  fi
+  if [[ -f "$ufile" ]]; then
+    local checked s_lat s_has m_lat m_has
+    checked="$(jq -r '.checked_at // "-"' "$ufile" 2>/dev/null || echo "-")"
+    s_lat="$(jq -r '.slipstream_latest // "-"' "$ufile" 2>/dev/null || echo "-")"
+    s_has="$(jq -r '.slipstream_has_update // false' "$ufile" 2>/dev/null || echo "false")"
+    m_lat="$(jq -r '.mihomo_latest // "-"' "$ufile" 2>/dev/null || echo "-")"
+    m_has="$(jq -r '.mihomo_has_update // false' "$ufile" 2>/dev/null || echo "false")"
+    printf '  最近检查         : %s\n' "$checked"
+    printf '  Slipstream 最新  : %s (有更新=%s)\n' "$s_lat" "$s_has"
+    printf '  mihomo 最新      : %s (有更新=%s)\n' "$m_lat" "$m_has"
+  else
+    echo "  尚未执行更新检查（可运行 ./scripts/check-update.sh）"
+  fi
 }
 
 show_backups() {
@@ -175,6 +200,7 @@ main() {
   show_core_api
   show_probes
   show_health_state
+  show_update_status
   show_timers
   show_backups
 }

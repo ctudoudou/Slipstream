@@ -8,6 +8,9 @@
 
 ## 核心特性
 
+- **内置轻量 Web 管理控制台 (`webui/server.py`, 默认端口 `8081`)**：零外部依赖，浏览器直接配置主/备机场订阅、拉取代理、自定义规则、告警通道，支持一键同步、一键回滚与版本更新检查。
+- **免 vim 极简命令行配置 (`scripts/setup.sh`)**：支持交互向导与单行命令参数配置，自动探测网卡 IP/网关并生成随机 `API_SECRET`，支持**先启动、后在 Web 页面填写机场订阅**。
+- **自动检查更新 (`scripts/check-update.sh`)**：每日自动检测 Slipstream Releases 与 `mihomo` 内核新版本，去重推送告警并在 Web 控制台与 `status.sh` 展示。
 - **双容器精简架构**：`mihomo`（`host` 网络 + TUN 透明代理 + fake-ip DNS）搭配 `metacubexd` WebUI，日志自动轮转，容器内置健康检查。
 - **安全原子更新流水线 (`scripts/update.sh`)**：
   - 独立 staging 目录渲染模板与拉取订阅/规则集；
@@ -57,45 +60,50 @@ Slipstream/
 - 推荐系统：**Debian 12 (Bookworm)** 最小化安装 VM（建议 2 vCPU / 1–2 GB RAM，网卡模式为桥接 `br0`）。
 - 提前在主路由规划一个避开 DHCP 地址池的静态 IP（例如 `192.168.1.2/24`）。
 
-### 2. 拉取代码并配置 `.env`
+### 2. 免 vim 命令行一键配置并启动
+
+无需手动 `vim`/`nano` 编辑 `.env`，直接使用 `scripts/setup.sh`：
 
 ```bash
-git clone <your-repo-url> /opt/slipstream
-cd /opt/slipstream
-cp .env.example .env
-chmod 600 .env
+# 方式 1：交互式向导（自动探测当前 IP/网关、自动生成 API_SECRET，一路回车即可，机场订阅可先留空）
+sudo ./scripts/setup.sh
+
+# 方式 2：单行命令直接配置并部署（先启动，随后到 Web 管理控制台填写机场订阅）
+sudo ./scripts/setup.sh --ip 192.168.1.2/24 --gateway 192.168.1.1 --yes --apply
+
+# 方式 3：直接带入机场订阅一步到位
+sudo ./scripts/setup.sh --ip 192.168.1.2/24 --gateway 192.168.1.1 --sub "https://example.com/sub" --yes --apply
 ```
 
-编辑 `.env`，重点填写以下必填项：
+> 执行完成后会打印自动生成的 `API_SECRET` 与管理控制台地址。核对 `/etc/network/interfaces` 无误后执行 `sudo reboot` 使静态 IP 生效。
+
+<details>
+<summary>完整 .env 参数说明（如需手动微调）</summary>
 
 | 变量 | 说明 | 示例 |
 | :--- | :--- | :--- |
 | `VM_STATIC_IP` | VM 静态 IP（CIDR 格式，避开主路由 DHCP 池） | `192.168.1.2/24` |
 | `VM_GATEWAY` | 主路由 LAN IP | `192.168.1.1` |
 | `VM_HOST_DNS` | VM 自身解析用 DNS（**严禁填 `127.0.0.1`**，确保代理崩溃时 VM 仍能自救） | `223.5.5.5` |
-| `API_SECRET` | mihomo API 强密钥（不能以 `change_me` 开头，不能含引号/反斜杠/空格） | `openssl rand -hex 16` |
-| `SUB_URL_PRIMARY` | 主机场订阅链接（支持 Clash/mihomo 格式） | `https://...` |
+| `API_SECRET` | mihomo 与管理控制台共用强密钥（`setup.sh` 会自动生成） | `openssl rand -hex 16` |
+| `ADMIN_PORT` | Slipstream Web 管理控制台端口 | `8081` |
+| `WEBUI_PORT` | metacubexd 节点面板端口 | `8080` |
+| `SUB_URL_PRIMARY` | 主机场订阅链接（初次可留空，启动后在 Web 控制台填写） | `https://...` |
 | `SUB_URL_BACKUP` | 备用机场订阅链接（可选，配置后自动启用 `Auto-Backup` 主备自愈） | 留空或 `https://...` |
 | `DOCKER_APT_MIRROR` | Docker CE APT 安装源（中国大陆默认阿里云镜像；海外可改为 `https://download.docker.com`） | `https://mirrors.aliyun.com/docker-ce` |
 | `SUB_FETCH_MODE` | 订阅/规则集拉取方式：`auto` / `direct` / `proxy` | `auto` |
-| `SUB_FETCH_PROXY` | 拉取用外部代理（可选，首次部署若无法直连 GitHub/机场可填写） | `http://192.168.1.10:7890` |
+| `SUB_FETCH_PROXY` | 拉取用外部代理（可选） | `http://192.168.1.10:7890` |
+| `UPDATE_CHECK_REPO` | 自动更新检查的 GitHub 仓库 | `ctudoudou/Slipstream` |
 | `NOTIFY_TYPE` | 告警渠道：`none` / `telegram` / `bark` / `webhook` | `bark` |
 
-> **提示**：如国内环境直连 GitHub 下载 `.mrs` 规则集不稳定，可将 `RULESET_BASE` 替换为可用的加速镜像前缀。
+</details>
 
-### 3. 一键初始化 VM
+### 3. 在 Web 页面配置机场与管理服务
 
-```bash
-# 推荐首次先加 --no-reboot，核对 /etc/network/interfaces 无误后再手动 reboot
-sudo ./scripts/init-vm.sh --no-reboot
-```
-
-核对静态网络配置无误后重启：
-
-```bash
-cat /etc/network/interfaces
-sudo reboot
-```
+- **Slipstream 管理控制台**：浏览器打开 `http://<VM_STATIC_IP>:8081`（使用 `API_SECRET` 登录）
+  - 在「机场订阅」页填写主/备机场订阅链接，点击「保存并生效」即可自动完成预检与热重载；
+  - 支持在线编辑自定义规则、配置告警通知、一键回滚历史配置、一键检查版本更新。
+- **metacubexd 节点面板**：浏览器打开 `http://<VM_STATIC_IP>:8080`（或从管理控制台右上角一键跳转），填入后端 `http://<VM_STATIC_IP>:9090` 与 `API_SECRET` 即可切换节点、测速与查看实时流量。
 
 ### 4. 配置局域网设备 / 主路由接入
 
@@ -144,14 +152,10 @@ ssh <user>@<vm-ip>
 sudo apt-get update && sudo apt-get install -y unzip
 sudo unzip /tmp/slipstream-bundle-amd64.zip -d /opt
 cd /opt/slipstream
-cp .env.example .env && chmod 600 .env
-# 编辑 .env 填入静态 IP、API_SECRET、SUB_URL_PRIMARY 等
-nano .env
 
-# 一键初始化：自动走国内源装 Docker、docker load 离线镜像、导入离线规则集
-sudo ./scripts/init-vm.sh --no-reboot
-# 若已打入 offline/providers/primary.yaml 且想全程跳过首次联网拉取：
-# sudo ./scripts/init-vm.sh --no-reboot --offline
+# 免 vim，一条命令配置静态 IP 并自动走国内源安装 Docker、加载离线镜像与规则集：
+sudo ./scripts/setup.sh --ip 192.168.1.2/24 --gateway 192.168.1.1 --yes --apply
+# 启动后打开 http://192.168.1.2:8081 在网页中填写机场订阅即可！
 ```
 
 核对 `/etc/network/interfaces` 无误后执行 `sudo reboot` 即可。
@@ -178,7 +182,14 @@ sudo ./scripts/rollback.sh 1            # 回滚至最新备份并热重载
 # 4. 测试告警通知通道
 ./scripts/lib/notify.sh info "测试通知" "Slipstream 告警通道连通性测试"
 
-# 5. 查看 systemd 定时任务与日志
+# 5. 手动检查 Slipstream 与 mihomo 版本更新
+./scripts/check-update.sh
+
+# 6. 通过命令行修改单个配置项并热重载（免编辑文件）
+sudo ./scripts/setup.sh --sub "https://new-airport.example/sub" --yes --reload
+
+# 7. 查看 systemd 服务、定时任务与日志
+systemctl status slipstream-admin.service
 systemctl list-timers 'slipstream-*'
 journalctl -u slipstream-health.service -n 50 --no-pager
 journalctl -u slipstream-update.service -n 50 --no-pager

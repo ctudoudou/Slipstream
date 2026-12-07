@@ -62,13 +62,16 @@ load_env() {
   source "$env_file"
   set +a
 
+  : "${ADMIN_PORT:=8081}"
   : "${IPV6_ENABLE:=false}"
   : "${SUB_FETCH_MODE:=auto}"
   : "${SUB_FETCH_PROXY:=}"
   : "${RULESET_BASE:=https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo}"
   : "${HEALTH_FAIL_THRESHOLD:=3}"
   : "${HEALTH_RESTART_COOLDOWN:=600}"
+  : "${UPDATE_CHECK_REPO:=ctudoudou/Slipstream}"
   : "${NOTIFY_TYPE:=none}"
+  : "${SUB_URL_PRIMARY:=}"
   : "${SUB_URL_BACKUP:=}"
   : "${TG_BOT_TOKEN:=}"
   : "${TG_CHAT_ID:=}"
@@ -82,8 +85,8 @@ load_env() {
   RULESET_BASE="${RULESET_BASE%/}"
   DOCKER_APT_MIRROR="${DOCKER_APT_MIRROR%/}"
 
-  export IPV6_ENABLE SUB_FETCH_MODE SUB_FETCH_PROXY RULESET_BASE
-  export HEALTH_FAIL_THRESHOLD HEALTH_RESTART_COOLDOWN NOTIFY_TYPE SUB_URL_BACKUP
+  export ADMIN_PORT IPV6_ENABLE SUB_FETCH_MODE SUB_FETCH_PROXY RULESET_BASE
+  export HEALTH_FAIL_THRESHOLD HEALTH_RESTART_COOLDOWN UPDATE_CHECK_REPO NOTIFY_TYPE SUB_URL_PRIMARY SUB_URL_BACKUP
   export TG_BOT_TOKEN TG_CHAT_ID BARK_URL WEBHOOK_URL
   export VM_STATIC_IP VM_GATEWAY VM_HOST_DNS DOCKER_APT_MIRROR
 }
@@ -176,13 +179,21 @@ validate_env() {
     log_error "环境变量 WEBUI_PORT 无效: ${WEBUI_PORT:-<empty>}"
     errors=$((errors + 1))
   fi
+  if ! is_valid_port "${ADMIN_PORT:-}"; then
+    log_error "环境变量 ADMIN_PORT 无效: ${ADMIN_PORT:-<empty>}"
+    errors=$((errors + 1))
+  fi
 
-  if ! _is_http_url "${SUB_URL_PRIMARY:-}"; then
-    log_error "环境变量 SUB_URL_PRIMARY 必须为有效的 http(s):// URL。"
+  if [[ -n "${SUB_URL_PRIMARY:-}" ]] && ! _is_http_url "${SUB_URL_PRIMARY}"; then
+    log_error "环境变量 SUB_URL_PRIMARY 若配置则必须为有效的 http(s):// URL。"
     errors=$((errors + 1))
   fi
   if [[ -n "${SUB_URL_BACKUP:-}" ]] && ! _is_http_url "${SUB_URL_BACKUP}"; then
     log_error "环境变量 SUB_URL_BACKUP 若配置则必须为有效的 http(s):// URL。"
+    errors=$((errors + 1))
+  fi
+  if [[ -z "${SUB_URL_PRIMARY:-}" && -n "${SUB_URL_BACKUP:-}" ]]; then
+    log_error "配置了 SUB_URL_BACKUP 时必须同时配置 SUB_URL_PRIMARY。"
     errors=$((errors + 1))
   fi
 

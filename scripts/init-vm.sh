@@ -81,7 +81,7 @@ install_dependencies_and_docker() {
   log_info "安装基础依赖包..."
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq curl git jq gettext-base ca-certificates gnupg dnsutils iproute2
+  apt-get install -y -qq curl git jq gettext-base ca-certificates gnupg dnsutils iproute2 python3 unzip
 
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     log_info "检测到 Docker Engine 与 Compose 插件已安装，跳过安装。"
@@ -181,9 +181,16 @@ start_containers_and_wait() {
 }
 
 install_systemd_units() {
-  log_info "安装并启用 systemd 定时任务..."
+  log_info "安装并启用 systemd 服务与定时任务..."
   local unit_name src dst line
-  for unit_name in slipstream-update.service slipstream-update.timer slipstream-health.service slipstream-health.timer; do
+  for unit_name in \
+    slipstream-admin.service \
+    slipstream-update.service \
+    slipstream-update.timer \
+    slipstream-health.service \
+    slipstream-health.timer \
+    slipstream-check-update.service \
+    slipstream-check-update.timer; do
     src="${SLIPSTREAM_ROOT}/systemd/${unit_name}"
     dst="/etc/systemd/system/${unit_name}"
     : > "${dst}.tmp"
@@ -196,7 +203,7 @@ install_systemd_units() {
   done
 
   systemctl daemon-reload
-  systemctl enable --now slipstream-update.timer slipstream-health.timer
+  systemctl enable --now slipstream-admin.service slipstream-update.timer slipstream-health.timer slipstream-check-update.timer
 }
 
 configure_static_network() {
@@ -272,7 +279,8 @@ EOF
 Slipstream 初始化完成！
 静态 IP 已写入 (${iface}): ${VM_STATIC_IP} (网关: ${VM_GATEWAY})
 重启后请使用新地址登录: ssh <user>@${static_ip_only}
-WebUI 面板地址:         http://${static_ip_only}:${WEBUI_PORT}
+管理控制台 (配机场/规则): http://${static_ip_only}:${ADMIN_PORT}
+metacubexd 节点面板:     http://${static_ip_only}:${WEBUI_PORT}
 
 如因 IP/网关填错导致 SSH 失联，可通过 Unraid VNC 控制台执行救砖:
   cp /etc/network/interfaces.orig-dhcp /etc/network/interfaces && reboot

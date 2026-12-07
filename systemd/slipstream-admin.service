@@ -1,0 +1,17 @@
+[Unit]
+Description=Slipstream Web Admin Console
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SLIPSTREAM_ROOT__
+Environment=SLIPSTREAM_ROOT=__SLIPSTREAM_ROOT__
+ExecStart=/usr/bin/env python3 __SLIPSTREAM_ROOT__/webui/server.py
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

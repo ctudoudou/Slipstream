@@ -188,6 +188,14 @@ main() {
   fi
 
   # 检查项 B: 海外代理出站连通性检查
+  if [[ -z "${SUB_URL_PRIMARY}" ]]; then
+    log_info "尚未配置 SUB_URL_PRIMARY（待配置直连模式），跳过海外代理出站拨测。"
+    PROXY_FAIL_COUNT=0
+    PROXY_ALERTED=0
+    save_state
+    return 0
+  fi
+
   local http_code
   http_code="$(curl -sS --connect-timeout 3 --max-time 5 \
     -x "http://127.0.0.1:${MIXED_PORT}" \

@@ -55,6 +55,73 @@ render_config() {
     return 1
   fi
 
+  if [[ -z "${SUB_URL_PRIMARY}" ]]; then
+    log_warn "尚未配置 SUB_URL_PRIMARY，将以待配置直连模式渲染 config.yaml（启动后可在 Web 管理控制台填写机场订阅）。"
+    local tmp_standby="${output_file}.render"
+    local envsubst_out="${output_file}.envsubst"
+    local whitelist='${MIXED_PORT} ${IPV6_ENABLE} ${API_PORT} ${API_SECRET} ${RULESET_BASE}'
+    envsubst "$whitelist" < "$template_file" > "$envsubst_out"
+
+    : > "$tmp_standby"
+    local in_skip_section=0
+    local line trimmed
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        "proxy-providers:")
+          in_skip_section=1
+          continue
+          ;;
+        "proxy-groups:")
+          in_skip_section=1
+          cat >> "$tmp_standby" <<'EOF'
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [DIRECT]
+  - name: AI
+    type: select
+    proxies: [DIRECT]
+  - name: Direct
+    type: select
+    proxies: [DIRECT]
+EOF
+          continue
+          ;;
+        "rule-providers:")
+          in_skip_section=0
+          printf '%s\n' "$line" >> "$tmp_standby"
+          continue
+          ;;
+      esac
+      if [[ "$in_skip_section" -eq 1 ]]; then
+        continue
+      fi
+      case "$line" in
+        *"# __CUSTOM_RULES_ANCHOR__"*)
+          if [[ -f "$custom_rules_file" ]]; then
+            local rule_line
+            while IFS= read -r rule_line || [[ -n "$rule_line" ]]; do
+              rule_line="${rule_line%$'\r'}"
+              trimmed="${rule_line#"${rule_line%%[![:space:]]*}"}"
+              if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+                continue
+              fi
+              printf '  %s\n' "$trimmed" >> "$tmp_standby"
+            done < "$custom_rules_file"
+          fi
+          ;;
+        *)
+          printf '%s\n' "$line" >> "$tmp_standby"
+          ;;
+      esac
+    done < "$envsubst_out"
+
+    rm -f "$envsubst_out"
+    mv -f "$tmp_standby" "$output_file"
+    return 0
+  fi
+
   local provider_uses proxy_subgroups
   if [[ -n "${SUB_URL_BACKUP}" ]]; then
     provider_uses="[primary, backup]"
@@ -224,7 +291,9 @@ fetch_asset() {
 fetch_all_assets() {
   local staging_dir="$1"
 
-  fetch_asset "${SUB_URL_PRIMARY}" "${staging_dir}/providers/primary.yaml" "yaml" "主订阅 (primary.yaml)"
+  if [[ -n "${SUB_URL_PRIMARY}" ]]; then
+    fetch_asset "${SUB_URL_PRIMARY}" "${staging_dir}/providers/primary.yaml" "yaml" "主订阅 (primary.yaml)"
+  fi
   if [[ -n "${SUB_URL_BACKUP}" ]]; then
     fetch_asset "${SUB_URL_BACKUP}" "${staging_dir}/providers/backup.yaml" "yaml" "备用订阅 (backup.yaml)"
   fi
@@ -240,7 +309,6 @@ fetch_all_assets() {
 verify_staging_assets() {
   local staging_dir="$1"
   local -a required_files=(
-    "${staging_dir}/providers/primary.yaml"
     "${staging_dir}/ruleset/private.mrs"
     "${staging_dir}/ruleset/cn.mrs"
     "${staging_dir}/ruleset/ai.mrs"
@@ -248,6 +316,9 @@ verify_staging_assets() {
     "${staging_dir}/ruleset/private-ip.mrs"
     "${staging_dir}/ruleset/cn-ip.mrs"
   )
+  if [[ -n "${SUB_URL_PRIMARY}" ]]; then
+    required_files+=("${staging_dir}/providers/primary.yaml")
+  fi
   if [[ -n "${SUB_URL_BACKUP}" ]]; then
     required_files+=("${staging_dir}/providers/backup.yaml")
   fi
@@ -309,7 +380,10 @@ reload_core_config() {
 
 refresh_providers_only() {
   local failed=0
-  local -a providers=("primary")
+  local -a providers=()
+  if [[ -n "${SUB_URL_PRIMARY}" ]]; then
+    providers+=("primary")
+  fi
   if [[ -n "${SUB_URL_BACKUP}" ]]; then
     providers+=("backup")
   fi
