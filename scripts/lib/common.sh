@@ -77,13 +77,15 @@ load_env() {
   : "${VM_STATIC_IP:=}"
   : "${VM_GATEWAY:=}"
   : "${VM_HOST_DNS:=}"
+  : "${DOCKER_APT_MIRROR:=https://mirrors.aliyun.com/docker-ce}"
 
   RULESET_BASE="${RULESET_BASE%/}"
+  DOCKER_APT_MIRROR="${DOCKER_APT_MIRROR%/}"
 
   export IPV6_ENABLE SUB_FETCH_MODE SUB_FETCH_PROXY RULESET_BASE
   export HEALTH_FAIL_THRESHOLD HEALTH_RESTART_COOLDOWN NOTIFY_TYPE SUB_URL_BACKUP
   export TG_BOT_TOKEN TG_CHAT_ID BARK_URL WEBHOOK_URL
-  export VM_STATIC_IP VM_GATEWAY VM_HOST_DNS
+  export VM_STATIC_IP VM_GATEWAY VM_HOST_DNS DOCKER_APT_MIRROR
 }
 
 is_valid_ipv4() {
@@ -241,6 +243,10 @@ validate_env() {
       errors=$((errors + 1))
     elif [[ "${VM_HOST_DNS}" == 127.* || "${VM_HOST_DNS}" == "0.0.0.0" ]]; then
       log_error "严禁将 VM_HOST_DNS 设为 ${VM_HOST_DNS}，代理容器故障时会导致 VM 无法自救。"
+      errors=$((errors + 1))
+    fi
+    if ! _is_http_url "${DOCKER_APT_MIRROR}"; then
+      log_error "环境变量 DOCKER_APT_MIRROR 必须为有效的 http(s):// URL。"
       errors=$((errors + 1))
     fi
   fi

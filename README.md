@@ -36,6 +36,7 @@ Slipstream/
 │   ├── healthcheck.sh              # 健康检查与自愈脚本
 │   ├── status.sh                   # 运行状态与连通性一键诊断
 │   ├── rollback.sh                 # 历史配置备份查看与手动回滚
+│   ├── pack-release.sh             # 生成自带离线镜像与规则集的 zip 部署包
 │   └── lib/
 │       ├── common.sh               # 公共日志、环境加载、参数校验与排他锁
 │       └── notify.sh               # 多渠道告警通知模块
@@ -75,6 +76,7 @@ chmod 600 .env
 | `API_SECRET` | mihomo API 强密钥（不能以 `change_me` 开头，不能含引号/反斜杠/空格） | `openssl rand -hex 16` |
 | `SUB_URL_PRIMARY` | 主机场订阅链接（支持 Clash/mihomo 格式） | `https://...` |
 | `SUB_URL_BACKUP` | 备用机场订阅链接（可选，配置后自动启用 `Auto-Backup` 主备自愈） | 留空或 `https://...` |
+| `DOCKER_APT_MIRROR` | Docker CE APT 安装源（中国大陆默认阿里云镜像；海外可改为 `https://download.docker.com`） | `https://mirrors.aliyun.com/docker-ce` |
 | `SUB_FETCH_MODE` | 订阅/规则集拉取方式：`auto` / `direct` / `proxy` | `auto` |
 | `SUB_FETCH_PROXY` | 拉取用外部代理（可选，首次部署若无法直连 GitHub/机场可填写） | `http://192.168.1.10:7890` |
 | `NOTIFY_TYPE` | 告警渠道：`none` / `telegram` / `bark` / `webhook` | `bark` |
@@ -108,6 +110,45 @@ sudo reboot
 浏览器访问 `http://<VM_STATIC_IP>:<WEBUI_PORT>`（默认 `8080`），在 metacubexd 中填入：
 - **后端地址**：`http://<VM_STATIC_IP>:<API_PORT>`（默认 `9090`）
 - **Secret**：`.env` 中的 `API_SECRET`
+
+---
+
+## 中国大陆网络离线 Zip 部署指南（推荐）
+
+如果目标 Debian VM 位于中国大陆纯直连网络（无法直连 Docker Hub / GHCR / GitHub），可在任意可访问外网的电脑（macOS / Linux）上先打一个自带离线镜像与规则集的 zip 包，再上传至 VM 解压部署：
+
+### 1. 在有外网环境的电脑打包
+
+```bash
+# 默认按 linux/amd64 拉取镜像并下载 6 个 .mrs 规则集，输出到 dist/slipstream-bundle-amd64.zip
+./scripts/pack-release.sh
+
+# 如目标 VM 为 ARM64，或希望一并打入已下载的主订阅（可选）：
+./scripts/pack-release.sh --platform linux/arm64 --primary-sub ./primary.yaml
+```
+
+> 打包过程会自动排除 `.env`、`.git` 与 `runtime/`，不会泄露敏感配置。
+
+### 2. 上传至 Debian VM 并解压初始化
+
+```bash
+scp dist/slipstream-bundle-amd64.zip <user>@<vm-ip>:/tmp/
+ssh <user>@<vm-ip>
+
+sudo apt-get update && sudo apt-get install -y unzip
+sudo unzip /tmp/slipstream-bundle-amd64.zip -d /opt
+cd /opt/slipstream
+cp .env.example .env && chmod 600 .env
+# 编辑 .env 填入静态 IP、API_SECRET、SUB_URL_PRIMARY 等
+nano .env
+
+# 一键初始化：自动走国内源装 Docker、docker load 离线镜像、导入离线规则集
+sudo ./scripts/init-vm.sh --no-reboot
+# 若已打入 offline/providers/primary.yaml 且想全程跳过首次联网拉取：
+# sudo ./scripts/init-vm.sh --no-reboot --offline
+```
+
+核对 `/etc/network/interfaces` 无误后执行 `sudo reboot` 即可。
 
 ---
 

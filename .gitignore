@@ -1,6 +1,8 @@
 # 敏感与运行时文件
 .env
 runtime/
+dist/
+offline/
 *.bak
 *.bak.*
 *.new

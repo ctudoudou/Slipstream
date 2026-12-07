@@ -14,7 +14,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck jq gettext-base
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck jq gettext-base zip unzip
 
       - name: Run shellcheck
         run: shellcheck -x scripts/*.sh scripts/lib/*.sh tests/*.sh

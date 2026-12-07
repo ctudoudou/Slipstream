@@ -162,6 +162,7 @@ test_validate_env_case "validate_env 拒绝含双引号的 API_SECRET" "core" "0
 test_validate_env_case "validate_env 拒绝 VM_HOST_DNS=127.0.0.1" "vm" "0" "VM_HOST_DNS=127.0.0.1"
 test_validate_env_case "validate_env 拒绝 proxy 模式未配置代理" "core" "0" "SUB_FETCH_MODE=proxy"
 test_validate_env_case "validate_env 拒绝非法冷却时间" "core" "0" "HEALTH_RESTART_COOLDOWN=abc"
+test_validate_env_case "validate_env 拒绝非法 DOCKER_APT_MIRROR" "vm" "0" "DOCKER_APT_MIRROR=not-a-url"
 
 echo "=== 3. update.sh 渲染、预检与回滚测试 ==="
 WS_UPD="${TMP_BASE}/ws_update"
@@ -428,6 +429,87 @@ assert_contains "$(cat "$NOTIFY_LOG")" '"msg_type":"text"' "notify.sh 自动适�
 status_out="$(PATH="${WS_NT}/bin:${PATH}" SLIPSTREAM_ROOT="$WS_NT" SLIPSTREAM_STATE_FILE="$HC_STATE" bash "${WS_NT}/scripts/status.sh" --no-probe)"
 assert_contains "$status_out" 'mihomo 版本 : v1.19.34' "status.sh 展示内核版本"
 assert_contains "$status_out" 'Proxy        -> Auto-Primary' "status.sh 展示当前策略选路"
+
+echo "=== 7. pack-release.sh 与离线 zip 导入测试 ==="
+WS_PACK="${TMP_BASE}/ws_pack"
+setup_mock_workspace "$WS_PACK"
+cp -f "${REPO_ROOT}/.env.example" "${WS_PACK}/"
+cp -f "${REPO_ROOT}/.gitignore" "${WS_PACK}/"
+cp -f "${REPO_ROOT}/README.md" "${WS_PACK}/"
+mkdir -p "${WS_PACK}/systemd" "${WS_PACK}/tests"
+cp -f "${REPO_ROOT}/systemd/"* "${WS_PACK}/systemd/"
+
+cat > "${WS_PACK}/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_PACK_DOCKER_LOG:-/dev/null}"
+if [[ "$1" == "save" ]]; then
+  printf 'fake-docker-tar-stream-payload'
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "${WS_PACK}/bin/docker"
+
+cat > "${WS_PACK}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [[ -n "$out" ]]; then
+  printf '0123456789abcdef0123456789abcdef' > "$out"
+fi
+exit 0
+EOF
+chmod +x "${WS_PACK}/bin/curl"
+
+PACK_DOCKER_LOG="${WS_PACK}/pack_docker.log"
+: > "$PACK_DOCKER_LOG"
+OUT_ZIP="${TMP_BASE}/slipstream-offline-test.zip"
+
+PATH="${WS_PACK}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_PACK" \
+  MOCK_PACK_DOCKER_LOG="$PACK_DOCKER_LOG" \
+  bash "${WS_PACK}/scripts/pack-release.sh" \
+    --platform linux/amd64 \
+    --primary-sub "${WS_PACK}/runtime/providers/primary.yaml" \
+    -o "$OUT_ZIP" >/dev/null 2>&1
+
+assert_eq "1" "$( [[ -s "$OUT_ZIP" ]] && echo 1 || echo 0 )" "pack-release.sh 成功生成离线 zip 包"
+assert_contains "$(cat "$PACK_DOCKER_LOG")" "pull --platform linux/amd64 metacubex/mihomo:v1.19.34" "pack-release.sh 按指定架构拉取 mihomo 镜像"
+assert_contains "$(cat "$PACK_DOCKER_LOG")" "save metacubex/mihomo:v1.19.34" "pack-release.sh 导出离线镜像包"
+
+UNZIP_DIR="${TMP_BASE}/unzipped"
+mkdir -p "$UNZIP_DIR"
+unzip -q "$OUT_ZIP" -d "$UNZIP_DIR"
+BUNDLE_DIR="${UNZIP_DIR}/slipstream"
+
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/offline/images/slipstream-images.tar.gz" ]] && echo 1 || echo 0 )" "zip 内包含离线镜像压缩包"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/offline/ruleset/cn.mrs" ]] && echo 1 || echo 0 )" "zip 内包含预下载 .mrs 规则集"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/offline/providers/primary.yaml" ]] && echo 1 || echo 0 )" "zip 内包含预置主订阅"
+assert_eq "0" "$( [[ -e "${BUNDLE_DIR}/.env" ]] && echo 1 || echo 0 )" "zip 未泄露本地 .env 敏感文件"
+
+# 测试 init-vm.sh 的 import_offline_bundle 逻辑
+LOAD_DOCKER_LOG="${TMP_BASE}/load_docker.log"
+: > "$LOAD_DOCKER_LOG"
+mkdir -p "${BUNDLE_DIR}/runtime/providers" "${BUNDLE_DIR}/runtime/ruleset" "${BUNDLE_DIR}/runtime/backups"
+(
+  export PATH="${WS_PACK}/bin:${PATH}"
+  export SLIPSTREAM_ROOT="$BUNDLE_DIR"
+  export MOCK_PACK_DOCKER_LOG="$LOAD_DOCKER_LOG"
+  # shellcheck source=scripts/init-vm.sh
+  source "${BUNDLE_DIR}/scripts/init-vm.sh"
+  import_offline_bundle
+) >/dev/null 2>&1
+
+assert_contains "$(cat "$LOAD_DOCKER_LOG")" "load -i ${BUNDLE_DIR}/offline/images/slipstream-images.tar.gz" "init-vm.sh 自动 docker load 离线镜像"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/ruleset/cn.mrs" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线规则集到 runtime"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/providers/primary.yaml" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线主订阅到 runtime"
 
 echo ""
 echo "========================================"

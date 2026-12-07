@@ -6,11 +6,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/common.sh"
 
 NO_REBOOT=0
+OFFLINE_INIT=0
 
 usage() {
   cat <<'EOF'
 用法: init-vm.sh [选项]
   --no-reboot   写入静态 IP 后不自动重启，仅打印提示（便于人工二次核对）
+  --offline     离线初始化模式：导入 offline/ 离线资产后跳过联网拉取订阅与规则集（需已预置 primary.yaml 与 ruleset）
   -h, --help    显示帮助信息
 EOF
 }
@@ -19,6 +21,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-reboot)
       NO_REBOOT=1
+      ;;
+    --offline)
+      OFFLINE_INIT=1
       ;;
     -h|--help)
       usage
@@ -84,7 +89,7 @@ install_dependencies_and_docker() {
     return 0
   fi
 
-  log_info "安装 Docker Engine 与 docker-compose-plugin..."
+  log_info "安装 Docker Engine 与 docker-compose-plugin (源: ${DOCKER_APT_MIRROR})..."
   install -m 0755 -d /etc/apt/keyrings
   local -a curl_args=(-fsSL --connect-timeout 10 --max-time 30)
   if [[ -n "${SUB_FETCH_PROXY}" ]]; then
@@ -96,18 +101,57 @@ install_dependencies_and_docker() {
   distro_id="$(. /etc/os-release && echo "${ID:-debian}")"
   version_codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-bookworm}")"
 
-  curl "${curl_args[@]}" "https://download.docker.com/linux/${distro_id}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+  curl "${curl_args[@]}" "${DOCKER_APT_MIRROR}/linux/${distro_id}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
   chmod a+r /etc/apt/keyrings/docker.gpg
 
   local arch
   arch="$(dpkg --print-architecture)"
   cat > /etc/apt/sources.list.d/docker.list <<EOF
-deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${distro_id} ${version_codename} stable
+deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.gpg] ${DOCKER_APT_MIRROR}/linux/${distro_id} ${version_codename} stable
 EOF
 
   apt-get update -qq
   apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
   systemctl enable --now docker
+}
+
+import_offline_bundle() {
+  local offline_dir="${SLIPSTREAM_ROOT}/offline"
+  if [[ ! -d "$offline_dir" ]]; then
+    return 0
+  fi
+
+  local img_file
+  if [[ -d "${offline_dir}/images" ]]; then
+    for img_file in "${offline_dir}/images/"*.tar "${offline_dir}/images/"*.tar.gz "${offline_dir}/images/"*.tgz; do
+      [[ -f "$img_file" ]] || continue
+      log_info "检测到离线镜像包，正在导入: $(basename "$img_file")..."
+      docker load -i "$img_file"
+    done
+  fi
+
+  local src_file dst_file
+  if [[ -d "${offline_dir}/ruleset" ]]; then
+    for src_file in "${offline_dir}/ruleset/"*.mrs; do
+      [[ -s "$src_file" ]] || continue
+      dst_file="${SLIPSTREAM_ROOT}/runtime/ruleset/$(basename "$src_file")"
+      if [[ ! -s "$dst_file" ]]; then
+        cp -f "$src_file" "$dst_file"
+        log_info "已预置离线规则集: $(basename "$src_file")"
+      fi
+    done
+  fi
+
+  if [[ -d "${offline_dir}/providers" ]]; then
+    for src_file in "${offline_dir}/providers/"*.yaml; do
+      [[ -s "$src_file" ]] || continue
+      dst_file="${SLIPSTREAM_ROOT}/runtime/providers/$(basename "$src_file")"
+      if [[ ! -s "$dst_file" ]]; then
+        cp -f "$src_file" "$dst_file"
+        log_info "已预置离线订阅缓存: $(basename "$src_file")"
+      fi
+    done
+  fi
 }
 
 start_containers_and_wait() {
@@ -250,6 +294,7 @@ EOF
 
 main() {
   require_root
+  chmod +x "${SLIPSTREAM_ROOT}/scripts/"*.sh "${SLIPSTREAM_ROOT}/scripts/lib/"*.sh 2>/dev/null || true
   load_env
   validate_env vm
   chmod 600 "${SLIPSTREAM_ROOT}/.env"
@@ -258,11 +303,19 @@ main() {
   install_dependencies_and_docker
 
   mkdir -p "${SLIPSTREAM_ROOT}/runtime/backups" "${SLIPSTREAM_ROOT}/runtime/providers" "${SLIPSTREAM_ROOT}/runtime/ruleset"
-  "${SLIPSTREAM_ROOT}/scripts/update.sh" --init
+  import_offline_bundle
+
+  if [[ "$OFFLINE_INIT" -eq 1 ]]; then
+    "${SLIPSTREAM_ROOT}/scripts/update.sh" --init --skip-fetch
+  else
+    "${SLIPSTREAM_ROOT}/scripts/update.sh" --init
+  fi
 
   start_containers_and_wait
   install_systemd_units
   configure_static_network
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
