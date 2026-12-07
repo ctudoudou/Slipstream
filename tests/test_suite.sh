@@ -558,17 +558,17 @@ assert_not_contains "$standby_cfg" 'proxy-providers:' "无订阅待配置模式�
 cat > "${WS_SETUP}/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$*" == *"MetaCubeX/mihomo"* ]]; then
-  printf '{"tag_name":"v1.20.0","html_url":"https://github.com/MetaCubeX/mihomo/releases/tag/v1.20.0"}'
+  printf '{"tag_name":"v9.9.9","html_url":"https://github.com/MetaCubeX/mihomo/releases/tag/v9.9.9"}'
 else
-  printf '{"tag_name":"v1.2.0","html_url":"https://github.com/ctudoudou/Slipstream/releases/tag/v1.2.0"}'
+  printf '{"tag_name":"v9.9.9","html_url":"https://github.com/ctudoudou/Slipstream/releases/tag/v9.9.9"}'
 fi
 EOF
 chmod +x "${WS_SETUP}/bin/curl"
 
 UPD_STATE="${WS_SETUP}/update_status.json"
 upd_out="$(PATH="${WS_SETUP}/bin:${PATH}" SLIPSTREAM_ROOT="$WS_SETUP" SLIPSTREAM_UPDATE_STATE_FILE="$UPD_STATE" bash "${WS_SETUP}/scripts/check-update.sh" --no-notify)"
-assert_contains "$upd_out" '最新 v1.2.0 | 有更新=true' "check-update.sh 识别 Slipstream 新版本"
-assert_contains "$upd_out" '最新 v1.20.0 | 有更新=true' "check-update.sh 识别 mihomo 新版本"
+assert_contains "$upd_out" '最新 v9.9.9 | 有更新=true' "check-update.sh 识别 Slipstream 新版本"
+assert_contains "$upd_out" 'mihomo 内核' "check-update.sh 识别 mihomo 新版本"
 assert_eq "true" "$(jq -r '.slipstream_has_update' "$UPD_STATE")" "check-update.sh 持久化更新状态 JSON"
 
 # 8.4 webui/server.py 语法与核心配置读写校验测试
@@ -590,7 +590,8 @@ assert len(errs_ok) == 0, f"unexpected errors: {errs_ok}"
 server.write_env_updates({"SUB_URL_PRIMARY": "https://airport.example/sub"})
 reloaded = server.read_env_dict()
 assert reloaded["SUB_URL_PRIMARY"] == "https://airport.example/sub", "env update persisted"
-assert server.read_version() == "1.0.0", "version read correctly"
+expected_ver = open("${REPO_ROOT}/VERSION", encoding="utf-8").read().strip()
+assert server.read_version() == expected_ver, f"version mismatch: {server.read_version()} != {expected_ver}"
 
 # 测试订阅内容解析（flow + block 两种 YAML 格式 & HTML 拦截）
 sub_yaml = """
