@@ -166,7 +166,13 @@ main() {
   cp -f "${SLIPSTREAM_ROOT}/scripts/"*.sh "${bundle_root}/scripts/"
   cp -f "${SLIPSTREAM_ROOT}/scripts/lib/"*.sh "${bundle_root}/scripts/lib/"
   cp -f "${SLIPSTREAM_ROOT}/systemd/"* "${bundle_root}/systemd/"
-  [[ -d "${SLIPSTREAM_ROOT}/webui" ]] && cp -f "${SLIPSTREAM_ROOT}/webui/"* "${bundle_root}/webui/"
+  if [[ -d "${SLIPSTREAM_ROOT}/webui" ]]; then
+    cp -f "${SLIPSTREAM_ROOT}/webui/server.py" "${bundle_root}/webui/"
+    [[ -f "${SLIPSTREAM_ROOT}/webui/index.html" ]] && cp -f "${SLIPSTREAM_ROOT}/webui/index.html" "${bundle_root}/webui/"
+    if [[ -d "${SLIPSTREAM_ROOT}/webui/dist" ]]; then
+      cp -R "${SLIPSTREAM_ROOT}/webui/dist" "${bundle_root}/webui/dist"
+    fi
+  fi
   [[ -d "${SLIPSTREAM_ROOT}/tests" ]] && cp -f "${SLIPSTREAM_ROOT}/tests/"*.sh "${bundle_root}/tests/" 2>/dev/null || true
 
   chmod +x "${bundle_root}/scripts/"*.sh "${bundle_root}/scripts/lib/"*.sh

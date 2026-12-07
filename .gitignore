@@ -1,11 +1,12 @@
 # 敏感与运行时文件
 .env
-runtime/
-dist/
-offline/
+/runtime/
+/dist/
+/offline/
 *.bak
 *.bak.*
 *.new
 *.tmp
 .DS_Store
 __pycache__/
+webui/frontend/node_modules/

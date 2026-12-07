@@ -439,7 +439,9 @@ cp -f "${REPO_ROOT}/README.md" "${WS_PACK}/"
 cp -f "${REPO_ROOT}/VERSION" "${WS_PACK}/"
 mkdir -p "${WS_PACK}/systemd" "${WS_PACK}/tests" "${WS_PACK}/webui"
 cp -f "${REPO_ROOT}/systemd/"* "${WS_PACK}/systemd/"
-cp -f "${REPO_ROOT}/webui/"* "${WS_PACK}/webui/"
+cp -f "${REPO_ROOT}/webui/server.py" "${WS_PACK}/webui/"
+cp -f "${REPO_ROOT}/webui/index.html" "${WS_PACK}/webui/"
+cp -R "${REPO_ROOT}/webui/dist" "${WS_PACK}/webui/dist"
 
 cat > "${WS_PACK}/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -513,6 +515,7 @@ assert_contains "$(cat "$LOAD_DOCKER_LOG")" "load -i ${BUNDLE_DIR}/offline/image
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/ruleset/cn.mrs" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线规则集到 runtime"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/providers/primary.yaml" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线主订阅到 runtime"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/webui/server.py" ]] && echo 1 || echo 0 )" "zip 内包含 Web 管理控制台"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/webui/dist/index.html" ]] && echo 1 || echo 0 )" "zip 内包含 Ant Design 构建产物"
 
 echo "=== 8. 无订阅待配置模式、setup.sh、check-update.sh 与 Web 控制台测试 ==="
 WS_SETUP="${TMP_BASE}/ws_setup"
@@ -588,8 +591,48 @@ server.write_env_updates({"SUB_URL_PRIMARY": "https://airport.example/sub"})
 reloaded = server.read_env_dict()
 assert reloaded["SUB_URL_PRIMARY"] == "https://airport.example/sub", "env update persisted"
 assert server.read_version() == "1.0.0", "version read correctly"
+
+# 测试订阅内容解析（flow + block 两种 YAML 格式 & HTML 拦截）
+sub_yaml = """
+proxies:
+  - { name: "HK-01", type: ss, server: 1.1.1.1, port: 443 }
+  - name: "US-02"
+    type: trojan
+    server: 2.2.2.2
+    port: 443
+"""
+parsed = server.parse_subscription_content(sub_yaml)
+assert parsed["is_valid"] is True and parsed["node_count"] == 2, f"unexpected parsed: {parsed}"
+assert parsed["node_types"]["ss"] == 1 and parsed["node_types"]["trojan"] == 1
+assert server.parse_subscription_content("<html>blocked</html>")["is_valid"] is False
+
+# 测试 Subscription-Userinfo 响应头解析
+ui = server.parse_userinfo_header("HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=100; download=200; total=1000; expire=1800000000\r\n")
+assert ui["upload"] == 100 and ui["total"] == 1000
+
+# 测试规则体检与一键修复（缺前缀、全角逗号、小写类型/策略、IP 缺掩码与 no-resolve、重复规则）
+dirty_rules = """
+domain-suffix，nas.lan，direct
+- DOMAIN-SUFFIX,nas.lan,DIRECT
+- ip-cidr,192.168.1.10,direct
+"""
+res_fix = server.validate_and_fix_rules(dirty_rules)
+assert res_fix["valid"] is True and res_fix["issue_count"] >= 4, f"unexpected fix: {res_fix}"
+assert "- DOMAIN-SUFFIX,nas.lan,DIRECT" in res_fix["fixed_raw"]
+assert "- IP-CIDR,192.168.1.10/32,DIRECT,no-resolve" in res_fix["fixed_raw"]
+assert len(res_fix["parsed_rules"]) == 2, "duplicate rule should be deduplicated"
+
+# 测试简易规则匹配预览（自定义最高优先级 vs 内置 AI/CN/私网/兜底）
+m1 = server.preview_rule_match("app.nas.lan", res_fix["fixed_raw"])
+assert m1["source"] == "custom" and m1["policy"] == "DIRECT"
+m2 = server.preview_rule_match("https://claude.ai/chat", res_fix["fixed_raw"])
+assert m2["source"] == "builtin" and m2["policy"] == "AI"
+m3 = server.preview_rule_match("192.168.1.10", res_fix["fixed_raw"])
+assert m3["source"] == "custom" and m3["policy"] == "DIRECT"
+m4 = server.preview_rule_match("example.org", res_fix["fixed_raw"])
+assert m4["source"] == "builtin" and m4["policy"] == "Proxy"
 PYEOF
-  pass "webui/server.py 配置校验、原子写入与版本读取全部通过"
+  pass "webui/server.py 订阅解析、规则体检修复与命中预览全部通过"
 fi
 
 echo ""

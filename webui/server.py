@@ -2,11 +2,15 @@
 """Slipstream 轻量级 Web 管理控制台（仅使用 Python 3 标准库，零外部依赖）。"""
 
 import hmac
+import ipaddress
 import json
+import mimetypes
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,7 +23,9 @@ ROOT_DIR = os.environ.get(
 ENV_FILE = os.path.join(ROOT_DIR, ".env")
 CUSTOM_RULES_FILE = os.path.join(ROOT_DIR, "config", "custom-rules.yaml")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
-INDEX_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+WEBUI_DIR = os.path.dirname(os.path.abspath(__file__))
+DIST_DIR = os.path.join(WEBUI_DIR, "dist")
+FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
 
 EDITABLE_ENV_KEYS = (
     "SUB_URL_PRIMARY",
@@ -37,6 +43,35 @@ EDITABLE_ENV_KEYS = (
     "BARK_URL",
     "WEBHOOK_URL",
 )
+
+VALID_RULE_TYPES = {
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-REGEX",
+    "GEOSITE",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "SRC-IP-CIDR",
+    "GEOIP",
+    "DST-PORT",
+    "SRC-PORT",
+    "PROCESS-NAME",
+    "RULE-SET",
+    "MATCH",
+}
+
+CANONICAL_POLICIES = {
+    "direct": "DIRECT",
+    "proxy": "Proxy",
+    "ai": "AI",
+    "reject": "REJECT",
+    "auto-primary": "Auto-Primary",
+    "auto-backup": "Auto-Backup",
+    "manual": "Manual",
+}
+
+IP_RULE_TYPES = {"IP-CIDR", "IP-CIDR6", "GEOIP"}
 
 
 def read_env_dict():
@@ -154,6 +189,532 @@ def validate_config_payload(payload):
     return errors
 
 
+def parse_subscription_content(text):
+    """轻量解析 Clash/mihomo 订阅 YAML，提取节点数量、协议分布与前 10 个节点示例。"""
+    if re.search(r"<html|<!doctype\s+html", text, re.IGNORECASE):
+        return {"is_valid": False, "error": "返回内容为 HTML 网页（可能链接已失效或触发防爬验证）"}
+
+    node_types = {}
+    sample_nodes = []
+    node_count = 0
+
+    # 匹配单行 flow 格式: - { name: "xxx", type: ss, ... }
+    flow_pattern = re.compile(r"^\s*-\s*\{(.+)\}\s*$")
+    name_inline_re = re.compile(r"""(?:^|,)\s*name\s*:\s*(['"]?)(.+?)\1(?:\s*,|\s*$)""")
+    type_inline_re = re.compile(r"""(?:^|,)\s*type\s*:\s*(['"]?)([A-Za-z0-9_-]+)\1(?:\s*,|\s*$)""")
+
+    # 匹配多行 block 格式:
+    # - name: xxx
+    #   type: ss
+    in_proxies = False
+    cur_name = None
+    cur_type = None
+
+    def flush_block():
+        nonlocal node_count, cur_name, cur_type
+        if cur_name or cur_type:
+            node_count += 1
+            t = (cur_type or "unknown").lower()
+            node_types[t] = node_types.get(t, 0) + 1
+            if cur_name and len(sample_nodes) < 12:
+                sample_nodes.append(cur_name)
+        cur_name = None
+        cur_type = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if re.match(r"^proxies\s*:\s*$", line):
+            in_proxies = True
+            continue
+        if in_proxies and re.match(r"^[A-Za-z0-9_-]+\s*:", line) and not line.startswith(" "):
+            flush_block()
+            in_proxies = False
+            continue
+        if not in_proxies:
+            continue
+
+        m_flow = flow_pattern.match(line)
+        if m_flow:
+            flush_block()
+            inner = m_flow.group(1)
+            nm = name_inline_re.search(inner)
+            tm = type_inline_re.search(inner)
+            node_count += 1
+            t = (tm.group(2) if tm else "unknown").lower()
+            node_types[t] = node_types.get(t, 0) + 1
+            if nm and len(sample_nodes) < 12:
+                sample_nodes.append(nm.group(2).strip())
+            continue
+
+        m_item_start = re.match(r"^\s*-\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if m_item_start:
+            flush_block()
+            k, v = m_item_start.group(1).strip(), m_item_start.group(2).strip().strip("\"'")
+            if k == "name":
+                cur_name = v
+            elif k == "type":
+                cur_type = v
+            continue
+
+        m_kv = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if m_kv and (cur_name is not None or cur_type is not None):
+            k, v = m_kv.group(1).strip(), m_kv.group(2).strip().strip("\"'")
+            if k == "name" and not cur_name:
+                cur_name = v
+            elif k == "type" and not cur_type:
+                cur_type = v
+
+    flush_block()
+
+    if node_count == 0:
+        return {
+            "is_valid": False,
+            "error": "未解析到有效的 Clash/mihomo proxies 节点（请确认订阅为 Clash 格式而非 Base64 节点列表）",
+            "node_count": 0,
+            "node_types": {},
+            "sample_nodes": [],
+        }
+
+    return {
+        "is_valid": True,
+        "node_count": node_count,
+        "node_types": node_types,
+        "sample_nodes": sample_nodes,
+    }
+
+
+def parse_userinfo_header(header_text):
+    """解析机场订阅响应头中的 Subscription-Userinfo。"""
+    m = re.search(r"(?im)^subscription-userinfo\s*:\s*(.+)$", header_text)
+    if not m:
+        return None
+    info = {}
+    for part in m.group(1).split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if v.isdigit():
+                info[k] = int(v)
+    return info or None
+
+
+def test_subscription_url(url, fetch_mode="auto", fetch_proxy="", mixed_port="7890"):
+    if not re.match(r"^https?://\S+$", url or ""):
+        return {"ok": False, "error": "订阅链接必须为有效的 http(s):// 地址", "elapsed_ms": 0}
+
+    proxy_candidate = fetch_proxy.strip()
+    if not proxy_candidate and mixed_port:
+        proxy_candidate = "http://127.0.0.1:{}".format(mixed_port)
+
+    attempts = []
+    if fetch_mode == "direct":
+        attempts.append(("direct", ""))
+    elif fetch_mode == "proxy":
+        if not proxy_candidate:
+            return {"ok": False, "error": "proxy 模式下未配置可用代理", "elapsed_ms": 0}
+        attempts.append(("proxy", proxy_candidate))
+    else:
+        attempts.append(("direct", ""))
+        if proxy_candidate:
+            attempts.append(("proxy", proxy_candidate))
+
+    last_err = "请求失败"
+    t_total = time.monotonic()
+
+    for via, proxy_arg in attempts:
+        t0 = time.monotonic()
+        with tempfile.NamedTemporaryFile(delete=False) as hdr_f, tempfile.NamedTemporaryFile(delete=False) as body_f:
+            hdr_path, body_path = hdr_f.name, body_f.name
+        try:
+            cmd = [
+                "curl",
+                "-sSL",
+                "--connect-timeout",
+                "8",
+                "--max-time",
+                "25",
+                "-A",
+                "clash-verge/v2.0.0",
+                "-D",
+                hdr_path,
+                "-o",
+                body_path,
+                "-w",
+                "%{http_code}",
+            ]
+            if proxy_arg:
+                cmd.extend(["-x", proxy_arg])
+            cmd.append(url)
+
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            http_code = (proc.stdout or "").strip() or "000"
+
+            if proc.returncode != 0 or not re.match(r"^2\d\d$", http_code):
+                last_err = "通过 {} 请求失败 (HTTP {}, {})".format(via, http_code, (proc.stderr or "").strip()[:120])
+                continue
+
+            with open(body_path, "rb") as bf:
+                raw_bytes = bf.read()
+            with open(hdr_path, "r", encoding="utf-8", errors="replace") as hf:
+                hdr_text = hf.read()
+
+            text = raw_bytes.decode("utf-8", errors="replace")
+            parsed = parse_subscription_content(text)
+            userinfo = parse_userinfo_header(hdr_text)
+
+            return {
+                "ok": bool(parsed.get("is_valid")),
+                "via": via,
+                "http_code": http_code,
+                "elapsed_ms": elapsed_ms,
+                "size_bytes": len(raw_bytes),
+                "node_count": parsed.get("node_count", 0),
+                "node_types": parsed.get("node_types", {}),
+                "sample_nodes": parsed.get("sample_nodes", []),
+                "userinfo": userinfo,
+                "error": parsed.get("error", "") if not parsed.get("is_valid") else "",
+            }
+        except Exception as exc:
+            last_err = "通过 {} 请求异常: {}".format(via, exc)
+        finally:
+            for p in (hdr_path, body_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+    return {
+        "ok": False,
+        "error": last_err,
+        "elapsed_ms": int((time.monotonic() - t_total) * 1000),
+    }
+
+
+def validate_and_fix_rules(raw_text):
+    """解析、校验并一键修复 custom-rules.yaml 规则。"""
+    issues = []
+    parsed_rules = []
+    fixed_lines = []
+    seen_rules = set()
+
+    for idx, orig_line in enumerate(raw_text.splitlines(), start=1):
+        line = orig_line.rstrip("\r")
+        stripped = line.strip()
+
+        if not stripped or stripped.startswith("#"):
+            fixed_lines.append(line)
+            continue
+
+        working = stripped
+        line_fixed = False
+
+        if "，" in working:
+            working = working.replace("，", ",")
+            issues.append({
+                "line": idx,
+                "severity": "warning",
+                "message": "包含中文全角逗号，已自动替换为半角逗号",
+                "original": orig_line,
+            })
+            line_fixed = True
+
+        if not working.startswith("- "):
+            if working.startswith("-"):
+                working = "- " + working[1:].lstrip()
+            else:
+                working = "- " + working
+            issues.append({
+                "line": idx,
+                "severity": "warning",
+                "message": "缺少标准 '- ' 前缀，已自动补全",
+                "original": orig_line,
+            })
+            line_fixed = True
+
+        body = working[2:].strip()
+        parts = [p.strip() for p in body.split(",")]
+        if len(parts) < 2:
+            issues.append({
+                "line": idx,
+                "severity": "error",
+                "message": "规则字段不足（至少需要 类型,值,策略）",
+                "original": orig_line,
+            })
+            fixed_lines.append(orig_line)
+            continue
+
+        rtype_raw = parts[0]
+        rtype = rtype_raw.upper()
+        if rtype != rtype_raw:
+            issues.append({
+                "line": idx,
+                "severity": "warning",
+                "message": "规则类型 '{}' 已规范为大写 '{}'".format(rtype_raw, rtype),
+                "original": orig_line,
+            })
+            line_fixed = True
+
+        if rtype not in VALID_RULE_TYPES:
+            issues.append({
+                "line": idx,
+                "severity": "error",
+                "message": "不支持的规则类型: {}".format(rtype),
+                "original": orig_line,
+            })
+            fixed_lines.append(orig_line)
+            continue
+
+        if rtype == "MATCH":
+            value = ""
+            policy_raw = parts[1]
+            extra = ""
+        else:
+            if len(parts) < 3:
+                issues.append({
+                    "line": idx,
+                    "severity": "error",
+                    "message": "{} 规则必须包含 3 段：类型,匹配值,策略".format(rtype),
+                    "original": orig_line,
+                })
+                fixed_lines.append(orig_line)
+                continue
+            value = parts[1]
+            policy_raw = parts[2]
+            extra = ",".join(parts[3:]) if len(parts) > 3 else ""
+
+            if not value:
+                issues.append({
+                    "line": idx,
+                    "severity": "error",
+                    "message": "匹配值不能为空",
+                    "original": orig_line,
+                })
+                fixed_lines.append(orig_line)
+                continue
+
+            if rtype in ("IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR"):
+                if "/" not in value:
+                    try:
+                        ip_obj = ipaddress.ip_address(value)
+                        suffix = "/32" if ip_obj.version == 4 else "/128"
+                        value = value + suffix
+                        issues.append({
+                            "line": idx,
+                            "severity": "warning",
+                            "message": "IP 规则缺少掩码，已自动补全为 {}".format(value),
+                            "original": orig_line,
+                        })
+                        line_fixed = True
+                    except ValueError:
+                        issues.append({
+                            "line": idx,
+                            "severity": "error",
+                            "message": "无效的 IP/CIDR 格式: {}".format(value),
+                            "original": orig_line,
+                        })
+                        fixed_lines.append(orig_line)
+                        continue
+                else:
+                    try:
+                        ipaddress.ip_network(value, strict=False)
+                    except ValueError:
+                        issues.append({
+                            "line": idx,
+                            "severity": "error",
+                            "message": "无效的 IP/CIDR 格式: {}".format(value),
+                            "original": orig_line,
+                        })
+                        fixed_lines.append(orig_line)
+                        continue
+
+            if rtype in IP_RULE_TYPES and "no-resolve" not in extra.lower():
+                extra = "no-resolve" if not extra else (extra + ",no-resolve")
+                issues.append({
+                    "line": idx,
+                    "severity": "info",
+                    "message": "IP 规则建议附加 no-resolve 以避免触发多余 DNS 解析，已自动补充",
+                    "original": orig_line,
+                })
+                line_fixed = True
+
+        policy = CANONICAL_POLICIES.get(policy_raw.lower(), policy_raw)
+        if policy != policy_raw:
+            issues.append({
+                "line": idx,
+                "severity": "warning",
+                "message": "策略 '{}' 已规范为 '{}'".format(policy_raw, policy),
+                "original": orig_line,
+            })
+            line_fixed = True
+        elif policy_raw.lower() not in CANONICAL_POLICIES:
+            issues.append({
+                "line": idx,
+                "severity": "warning",
+                "message": "策略 '{}' 非内置策略（内置：DIRECT / Proxy / AI / REJECT）".format(policy_raw),
+                "original": orig_line,
+            })
+
+        if rtype == "MATCH":
+            canonical = "- {},{}".format(rtype, policy)
+        elif extra:
+            canonical = "- {},{},{},{}".format(rtype, value, policy, extra)
+        else:
+            canonical = "- {},{},{}".format(rtype, value, policy)
+
+        if canonical in seen_rules:
+            issues.append({
+                "line": idx,
+                "severity": "warning",
+                "message": "检测到重复规则，修复时已自动去重",
+                "original": orig_line,
+            })
+            continue
+        seen_rules.add(canonical)
+
+        fixed_lines.append(canonical)
+        parsed_rules.append({
+            "line": idx,
+            "type": rtype,
+            "value": value,
+            "policy": policy,
+            "extra": extra,
+            "canonical": canonical,
+            "fixed": line_fixed,
+        })
+
+    has_errors = any(item["severity"] == "error" for item in issues)
+    return {
+        "valid": not has_errors,
+        "issue_count": len(issues),
+        "error_count": sum(1 for item in issues if item["severity"] == "error"),
+        "warning_count": sum(1 for item in issues if item["severity"] in ("warning", "info")),
+        "issues": issues,
+        "parsed_rules": parsed_rules,
+        "fixed_raw": "\n".join(fixed_lines) + ("\n" if raw_text.endswith("\n") or fixed_lines else ""),
+    }
+
+
+def preview_rule_match(target, raw_text):
+    """简易规则匹配预览：模拟 mihomo 规则优先级（自定义规则 -> 内置规则集）。"""
+    target = (target or "").strip().lower()
+    if not target:
+        return {"ok": False, "error": "请输入要预览测试的域名或 IP"}
+
+    # 剥离可能带入的协议和路径
+    target = re.sub(r"^https?://", "", target)
+    target = target.split("/", 1)[0].split(":", 1)[0]
+
+    is_ip = False
+    ip_obj = None
+    try:
+        ip_obj = ipaddress.ip_address(target)
+        is_ip = True
+    except ValueError:
+        pass
+
+    validated = validate_and_fix_rules(raw_text or "")
+    for rule in validated["parsed_rules"]:
+        rtype = rule["type"]
+        val = rule["value"].lower()
+        policy = rule["policy"]
+        matched = False
+
+        if not is_ip:
+            if rtype == "DOMAIN" and target == val:
+                matched = True
+            elif rtype == "DOMAIN-SUFFIX" and (target == val or target.endswith("." + val)):
+                matched = True
+            elif rtype == "DOMAIN-KEYWORD" and val in target:
+                matched = True
+            elif rtype == "DOMAIN-REGEX":
+                try:
+                    if re.search(rule["value"], target, re.IGNORECASE):
+                        matched = True
+                except re.error:
+                    pass
+        else:
+            if rtype in ("IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR"):
+                try:
+                    net = ipaddress.ip_network(rule["value"], strict=False)
+                    if ip_obj in net:
+                        matched = True
+                except ValueError:
+                    pass
+
+        if matched:
+            return {
+                "ok": True,
+                "target": target,
+                "source": "custom",
+                "matched_rule": rule["canonical"],
+                "policy": policy,
+                "explanation": "命中第 {} 行自定义规则（最高优先级），流量将走 {}。".format(rule["line"], policy),
+            }
+
+    # 内置规则链近似模拟
+    if not is_ip:
+        if target == "cp.cloudflare.com":
+            return {
+                "ok": True,
+                "target": target,
+                "source": "builtin",
+                "matched_rule": "- DOMAIN,cp.cloudflare.com,Proxy",
+                "policy": "Proxy",
+                "explanation": "命中内置健康拨测规则，强制走 Proxy。",
+            }
+        if target.endswith((".lan", ".local", ".localdomain", ".home.arpa")) or target == "localhost":
+            return {
+                "ok": True,
+                "target": target,
+                "source": "builtin",
+                "matched_rule": "- RULE-SET,private,DIRECT",
+                "policy": "DIRECT",
+                "explanation": "命中内置私有/内网域名规则集，直连放行。",
+            }
+        ai_domains = ("openai.com", "chatgpt.com", "claude.ai", "anthropic.com", "gemini.google.com", "perplexity.ai")
+        if any(target == d or target.endswith("." + d) for d in ai_domains):
+            return {
+                "ok": True,
+                "target": target,
+                "source": "builtin",
+                "matched_rule": "- RULE-SET,ai,AI",
+                "policy": "AI",
+                "explanation": "命中内置 AI 规则集，流量分流至 AI 专用策略组。",
+            }
+        cn_hints = (".cn", "qq.com", "weixin.qq.com", "baidu.com", "taobao.com", "tmall.com", "jd.com", "bilibili.com", "aliyun.com", "zhihu.com")
+        if any(target == d or target.endswith("." + d) or (d.startswith(".") and target.endswith(d)) for d in cn_hints):
+            return {
+                "ok": True,
+                "target": target,
+                "source": "builtin",
+                "matched_rule": "- RULE-SET,cn,DIRECT",
+                "policy": "DIRECT",
+                "explanation": "命中内置中国大陆域名规则集，直连访问。",
+            }
+    else:
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            return {
+                "ok": True,
+                "target": target,
+                "source": "builtin",
+                "matched_rule": "- RULE-SET,private-ip,DIRECT,no-resolve",
+                "policy": "DIRECT",
+                "explanation": "命中内置私网/回环 IP 规则集，直连放行。",
+            }
+
+    return {
+        "ok": True,
+        "target": target,
+        "source": "builtin",
+        "matched_rule": "- MATCH,Proxy",
+        "policy": "Proxy",
+        "explanation": "未命中自定义规则与国内/私网规则，由兜底规则 MATCH 转发至 Proxy 策略组。",
+    }
+
+
 def read_version():
     if os.path.isfile(VERSION_FILE):
         with open(VERSION_FILE, "r", encoding="utf-8") as fh:
@@ -164,6 +725,7 @@ def read_version():
 def run_script(args, timeout=180):
     env = os.environ.copy()
     env["SLIPSTREAM_ROOT"] = ROOT_DIR
+    t0 = time.monotonic()
     try:
         proc = subprocess.run(
             args,
@@ -174,12 +736,12 @@ def run_script(args, timeout=180):
             universal_newlines=True,
             timeout=timeout,
         )
-        return proc.returncode, proc.stdout
+        return proc.returncode, proc.stdout, int((time.monotonic() - t0) * 1000)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout or ""
-        return 124, out + "\n[ERROR] 执行超时 ({}s)".format(timeout)
+        return 124, out + "\n[ERROR] 执行超时 ({}s)".format(timeout), int((time.monotonic() - t0) * 1000)
     except Exception as exc:
-        return 1, "[ERROR] 执行失败: {}".format(exc)
+        return 1, "[ERROR] 执行失败: {}".format(exc), int((time.monotonic() - t0) * 1000)
 
 
 def fetch_clash_json(api_port, api_secret, path):
@@ -262,7 +824,12 @@ def list_backups():
                 files.append((stat.st_mtime, name, stat.st_size))
     files.sort(key=lambda item: item[0], reverse=True)
     return [
-        {"index": idx + 1, "name": item[1], "size": item[2]}
+        {
+            "index": idx + 1,
+            "name": item[1],
+            "size": item[2],
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item[0])),
+        }
         for idx, item in enumerate(files)
     ]
 
@@ -285,11 +852,29 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_static_file(self, file_path):
+        mime, _ = mimetypes.guess_type(file_path)
+        if not mime:
+            mime = "application/octet-stream"
+        if mime.startswith("text/") or mime in ("application/javascript", "application/json"):
+            mime += "; charset=utf-8"
+        with open(file_path, "rb") as fh:
+            content = fh.read()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        if "/assets/" in file_path:
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        else:
+            self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(content)
+
     def _read_json_body(self):
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
             return {}
-        if length > 1024 * 1024:
+        if length > 2 * 1024 * 1024:
             raise ValueError("请求体过大")
         raw = self.rfile.read(length).decode("utf-8")
         return json.loads(raw)
@@ -311,20 +896,25 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
-            if not os.path.isfile(INDEX_HTML):
-                self._send_json(404, {"error": "index.html not found"})
-                return
-            with open(INDEX_HTML, "rb") as fh:
-                content = fh.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-            return
 
         if not path.startswith("/api/"):
+            # 优先从 webui/dist/ 提供 Ant Design 构建产物，其次降级到 webui/index.html
+            if os.path.isdir(DIST_DIR):
+                rel = path.lstrip("/") or "index.html"
+                candidate = os.path.realpath(os.path.join(DIST_DIR, rel))
+                dist_real = os.path.realpath(DIST_DIR)
+                if candidate.startswith(dist_real + os.sep) and os.path.isfile(candidate):
+                    self._send_static_file(candidate)
+                    return
+                dist_index = os.path.join(DIST_DIR, "index.html")
+                if os.path.isfile(dist_index):
+                    self._send_static_file(dist_index)
+                    return
+
+            if path in ("/", "/index.html") and os.path.isfile(FALLBACK_INDEX_HTML):
+                self._send_static_file(FALLBACK_INDEX_HTML)
+                return
+
             self._send_json(404, {"error": "Not found"})
             return
 
@@ -418,14 +1008,17 @@ class AdminHandler(BaseHTTPRequestHandler):
             apply_now = bool(body.get("apply", True))
             skip_fetch = bool(body.get("skip_fetch", False))
             if not apply_now:
-                self._send_json(200, {"ok": True, "output": "配置已保存（未触发重载）"})
+                self._send_json(200, {"ok": True, "elapsed_ms": 0, "output": "配置已保存（未触发重载）"})
                 return
 
             cmd = [os.path.join(ROOT_DIR, "scripts", "update.sh")]
             if skip_fetch:
                 cmd.append("--skip-fetch")
-            rc, out = run_script(cmd)
-            self._send_json(200 if rc == 0 else 500, {"ok": rc == 0, "returncode": rc, "output": out})
+            rc, out, elapsed_ms = run_script(cmd)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+            )
             return
 
         self._send_json(404, {"error": "Unknown API endpoint"})
@@ -444,14 +1037,40 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
             return
 
+        if path == "/api/actions/test-subscription":
+            env_data = read_env_dict()
+            url = str(body.get("url", "")).strip()
+            fetch_mode = str(body.get("fetch_mode", env_data.get("SUB_FETCH_MODE", "auto"))).strip()
+            fetch_proxy = str(body.get("fetch_proxy", env_data.get("SUB_FETCH_PROXY", ""))).strip()
+            mixed_port = env_data.get("MIXED_PORT", "7890")
+            result = test_subscription_url(url, fetch_mode=fetch_mode, fetch_proxy=fetch_proxy, mixed_port=mixed_port)
+            self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if path == "/api/rules/validate":
+            raw = str(body.get("raw", ""))
+            result = validate_and_fix_rules(raw)
+            self._send_json(200, result)
+            return
+
+        if path == "/api/rules/preview":
+            target = str(body.get("target", ""))
+            raw = str(body.get("raw", ""))
+            result = preview_rule_match(target, raw)
+            self._send_json(200 if result.get("ok") else 400, result)
+            return
+
         if path == "/api/actions/update":
             cmd = [os.path.join(ROOT_DIR, "scripts", "update.sh")]
             if body.get("force"):
                 cmd.append("--force")
             if body.get("skip_fetch"):
                 cmd.append("--skip-fetch")
-            rc, out = run_script(cmd)
-            self._send_json(200 if rc == 0 else 500, {"ok": rc == 0, "returncode": rc, "output": out})
+            rc, out, elapsed_ms = run_script(cmd)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+            )
             return
 
         if path == "/api/actions/rollback":
@@ -460,18 +1079,22 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "无效的备份目标参数"})
                 return
             cmd = [os.path.join(ROOT_DIR, "scripts", "rollback.sh"), target]
-            rc, out = run_script(cmd)
-            self._send_json(200 if rc == 0 else 500, {"ok": rc == 0, "returncode": rc, "output": out})
+            rc, out, elapsed_ms = run_script(cmd)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+            )
             return
 
         if path == "/api/actions/check-update":
             cmd = [os.path.join(ROOT_DIR, "scripts", "check-update.sh")]
-            rc, out = run_script(cmd, timeout=60)
+            rc, out, elapsed_ms = run_script(cmd, timeout=60)
             self._send_json(
                 200 if rc == 0 else 500,
                 {
                     "ok": rc == 0,
                     "returncode": rc,
+                    "elapsed_ms": elapsed_ms,
                     "output": out,
                     "update_status": read_update_status(),
                 },
@@ -485,8 +1108,11 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "Slipstream 测试通知",
                 "来自 Web 管理控制台的告警通道连通性测试。",
             ]
-            rc, out = run_script(cmd, timeout=20)
-            self._send_json(200 if rc == 0 else 500, {"ok": rc == 0, "returncode": rc, "output": out})
+            rc, out, elapsed_ms = run_script(cmd, timeout=20)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+            )
             return
 
         self._send_json(404, {"error": "Unknown API endpoint"})
