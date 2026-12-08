@@ -8,6 +8,16 @@ export default defineConfig({
     outDir: path.resolve(__dirname, '../dist'),
     emptyOutDir: true,
     sourcemap: false,
+    chunkSizeWarningLimit: 800,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom'],
+          'vendor-icons': ['@ant-design/icons'],
+          'vendor-antd': ['antd'],
+        },
+      },
+    },
   },
   server: {
     proxy: {

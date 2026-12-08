@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Slipstream 轻量级 Web 管理控制台（仅使用 Python 3 标准库，零外部依赖）。"""
 
+import gzip
 import hmac
 import ipaddress
 import json
@@ -948,16 +949,89 @@ def run_script(args, timeout=180):
         return 1, "[ERROR] 执行失败: {}".format(exc), int((time.monotonic() - t0) * 1000)
 
 
-def fetch_clash_json(api_port, api_secret, path):
+def fetch_clash_json(api_port, api_secret, path, method="GET", body_obj=None, timeout=3):
     url = "http://127.0.0.1:{}{}".format(api_port, path)
-    req = urllib.request.Request(url)
+    data = None
+    if body_obj is not None:
+        data = json.dumps(body_obj).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
     if api_secret:
         req.add_header("Authorization", "Bearer {}".format(api_secret))
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {"ok": True}
     except Exception:
         return None
+
+
+def inspect_containers_batch(names):
+    """一次 docker inspect 批量查询多个容器状态，避免多次子进程开销。"""
+    result = {n: {"status": "unknown", "health": "n/a"} for n in names}
+    try:
+        proc = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                "{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}n/a{{end}}",
+            ]
+            + list(names),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+            timeout=3,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = line.strip().split("|")
+            if len(parts) == 3:
+                cname = parts[0].lstrip("/")
+                if cname in result:
+                    result[cname] = {"status": parts[1], "health": parts[2]}
+    except Exception:
+        pass
+    return result
+
+
+def run_connectivity_probe(mixed_port):
+    """即时并发探测本地 DNS 与海外代理出站延迟。"""
+    dns_res = test_local_dns_query("qq.com")
+    t0 = time.monotonic()
+    proxy_ok = False
+    http_code = "000"
+    try:
+        proc = subprocess.run(
+            [
+                "curl",
+                "-sS",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "6",
+                "-x",
+                "http://127.0.0.1:{}".format(mixed_port),
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "http://cp.cloudflare.com/generate_204",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+            timeout=8,
+        )
+        http_code = (proc.stdout or "").strip() or "000"
+        proxy_ok = http_code == "204"
+    except Exception:
+        pass
+    proxy_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "dns": dns_res,
+        "proxy": {"ok": proxy_ok, "http_code": http_code, "elapsed_ms": proxy_ms},
+    }
 
 
 def delete_clash_connection(api_port, api_secret, conn_id):
@@ -1086,10 +1160,19 @@ class AdminHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("[slipstream-admin] {} - {}\n".format(self.address_string(), fmt % args))
 
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
     def _send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        use_gzip = len(body) > 1024 and self._accepts_gzip()
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1099,12 +1182,19 @@ class AdminHandler(BaseHTTPRequestHandler):
         mime, _ = mimetypes.guess_type(file_path)
         if not mime:
             mime = "application/octet-stream"
-        if mime.startswith("text/") or mime in ("application/javascript", "application/json"):
+        is_text = mime.startswith("text/") or mime in ("application/javascript", "application/json", "image/svg+xml")
+        if is_text:
             mime += "; charset=utf-8"
         with open(file_path, "rb") as fh:
             content = fh.read()
+        use_gzip = is_text and len(content) > 1024 and self._accepts_gzip()
+        if use_gzip:
+            content = gzip.compress(content, compresslevel=5)
         self.send_response(200)
         self.send_header("Content-Type", mime)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(content)))
         if "/assets/" in file_path:
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
@@ -1175,14 +1265,25 @@ class AdminHandler(BaseHTTPRequestHandler):
             api_port = env_data.get("API_PORT", "9090")
             api_secret = env_data.get("API_SECRET", "")
             ver_obj = fetch_clash_json(api_port, api_secret, "/version") or {}
+            all_proxies_resp = fetch_clash_json(api_port, api_secret, "/proxies") or {}
+            all_proxies = all_proxies_resp.get("proxies") or {}
             groups = {}
-            for grp in ("Proxy", "Auto-Primary", "Auto-Backup", "AI"):
-                info = fetch_clash_json(api_port, api_secret, "/proxies/{}".format(grp))
-                if info and "now" in info:
-                    groups[grp] = info["now"]
+            group_details = {}
+            for grp_name, info in all_proxies.items():
+                if not isinstance(info, dict):
+                    continue
+                if info.get("type") in ("Selector", "URLTest", "Fallback", "LoadBalance") and "now" in info:
+                    if grp_name in ("Proxy", "AI", "YouTube", "Netflix", "Telegram", "GitHub", "Google", "Apple") or grp_name.startswith("Auto-"):
+                        groups[grp_name] = info["now"]
+                        group_details[grp_name] = {
+                            "type": info.get("type"),
+                            "now": info.get("now"),
+                            "all": info.get("all") or [],
+                        }
 
             subs = db.list_subscriptions()
             enabled_subs = [s for s in subs if s.get("enabled")]
+            containers = inspect_containers_batch(["slipstream-core", "slipstream-ui"])
             self._send_json(
                 200,
                 {
@@ -1196,16 +1297,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "subscription_configured": len(enabled_subs) > 0,
                     "subscription_count": len(enabled_subs),
                     "subscription_total": len(subs),
-                    "containers": {
-                        "slipstream-core": inspect_container("slipstream-core"),
-                        "slipstream-ui": inspect_container("slipstream-ui"),
-                    },
+                    "containers": containers,
                     "groups": groups,
+                    "group_details": group_details,
                     "health_state": read_health_state(),
                     "update_status": read_update_status(),
                     "backups": list_backups(),
                     "subscription_tests": db.list_subscription_tests(10),
-                    "audit_logs": db.list_audit_logs(10),
+                    "audit_logs": db.list_audit_logs(15),
                 },
             )
             return
@@ -1570,6 +1669,31 @@ class AdminHandler(BaseHTTPRequestHandler):
             domain = str(body.get("domain", "")).strip()
             result = test_local_dns_query(domain)
             self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if path == "/api/actions/probe":
+            env_data = read_env_dict()
+            res = run_connectivity_probe(env_data.get("MIXED_PORT", "7890"))
+            self._send_json(200, res)
+            return
+
+        if path == "/api/clash/select":
+            group = str(body.get("group", "")).strip()
+            name = str(body.get("name", "")).strip()
+            if not group or not name:
+                self._send_json(400, {"error": "group 与 name 不能为空"})
+                return
+            env_data = read_env_dict()
+            quoted_grp = urllib.parse.quote(group, safe="")
+            res = fetch_clash_json(
+                env_data.get("API_PORT", "9090"),
+                env_data.get("API_SECRET", ""),
+                "/proxies/{}".format(quoted_grp),
+                method="PUT",
+                body_obj={"name": name},
+            )
+            ok = res is not None
+            self._send_json(200 if ok else 500, {"ok": ok, "group": group, "now": name})
             return
 
         if path == "/api/actions/test-subscription":
