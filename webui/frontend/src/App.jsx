@@ -23,10 +23,12 @@ import {
   CodeOutlined,
   DashboardOutlined,
   FileProtectOutlined,
+  GlobalOutlined,
   HistoryOutlined,
   LinkOutlined,
   LockOutlined,
   LogoutOutlined,
+  SwapOutlined,
 } from '@ant-design/icons';
 import {
   apiRequest,
@@ -38,7 +40,9 @@ import {
 } from './api';
 import OverviewPage from './components/OverviewPage';
 import SubscriptionPage from './components/SubscriptionPage';
+import RoutingPage from './components/RoutingPage';
 import RulesPage from './components/RulesPage';
+import TrafficPage from './components/TrafficPage';
 import NotifyPage from './components/NotifyPage';
 import BackupsPage from './components/BackupsPage';
 
@@ -150,6 +154,16 @@ export default function App() {
     setLogDrawerOpen(true);
   };
 
+  const handleQuickAddRule = (ruleLine) => {
+    setDraftCustomRules((prev) => {
+      const base = (prev || '').trimEnd();
+      if (base.includes(ruleLine)) return prev;
+      return base ? `${base}\n${ruleLine}\n` : `${ruleLine}\n`;
+    });
+    setActiveKey('rules');
+    message.info(`已添加到自定义规则草稿：${ruleLine}，请核对后点击「保存并快速生效」`);
+  };
+
   const metacubexdUrl = `${window.location.protocol}//${window.location.hostname}:${status?.webui_port || '8080'}`;
   const upd = status?.update_status;
 
@@ -207,7 +221,9 @@ export default function App() {
               onClick={({ key }) => setActiveKey(key)}
               items={[
                 { key: 'overview', icon: <DashboardOutlined />, label: '状态总览' },
+                { key: 'traffic', icon: <SwapOutlined />, label: '代理记录' },
                 { key: 'sub', icon: <ApiOutlined />, label: '机场订阅' },
+                { key: 'routing', icon: <GlobalOutlined />, label: '区域与分流' },
                 { key: 'rules', icon: <FileProtectOutlined />, label: '规则与预览' },
                 { key: 'notify', icon: <BellOutlined />, label: '告警与巡检' },
                 { key: 'backups', icon: <HistoryOutlined />, label: '备份与回滚' },
@@ -303,11 +319,26 @@ export default function App() {
                   onUnauthorized={handleUnauthorized}
                 />
               </div>
+              <div style={{ display: activeKey === 'traffic' ? 'block' : 'none' }}>
+                <TrafficPage
+                  active={activeKey === 'traffic'}
+                  onQuickAddRule={handleQuickAddRule}
+                  onUnauthorized={handleUnauthorized}
+                />
+              </div>
               <div style={{ display: activeKey === 'sub' ? 'block' : 'none' }}>
                 <SubscriptionPage
                   subscriptions={subscriptions}
                   config={config}
                   onSaved={loadAll}
+                  onLog={handleLog}
+                  onUnauthorized={handleUnauthorized}
+                />
+              </div>
+              <div style={{ display: activeKey === 'routing' ? 'block' : 'none' }}>
+                <RoutingPage
+                  active={activeKey === 'routing'}
+                  onApplied={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}
                 />

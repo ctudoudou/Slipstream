@@ -10,8 +10,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -28,6 +30,7 @@ ROOT_DIR = os.environ.get(
 ENV_FILE = os.path.join(ROOT_DIR, ".env")
 CUSTOM_RULES_FILE = os.path.join(ROOT_DIR, "config", "custom-rules.yaml")
 SUBSCRIPTIONS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "subscriptions.json")
+ROUTING_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "routing.json")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
 DIST_DIR = os.path.join(WEBUI_DIR, "dist")
 FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
@@ -48,7 +51,42 @@ def get_db():
                 rules_text = fh.read()
         _DB_INSTANCE.bootstrap_if_empty(editable_defaults, rules_text)
         sync_subscriptions_export(_DB_INSTANCE, sync_env=False)
+        sync_routing_export(_DB_INSTANCE)
     return _DB_INSTANCE
+
+
+def sync_routing_export(db):
+    """将 SQLite 中的区域转发组与服务分流规则原子导出到 runtime/routing.json。"""
+    payload = {
+        "regions": db.list_region_groups(),
+        "services": db.list_service_routes(),
+    }
+    os.makedirs(os.path.dirname(ROUTING_JSON_FILE), exist_ok=True)
+    tmp_path = "{}.tmp.{}".format(ROUTING_JSON_FILE, os.getpid())
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, ROUTING_JSON_FILE)
+    return payload
+
+
+def validate_region_payload(body, partial=False):
+    errors = []
+    if not partial or "name" in body:
+        name = str(body.get("name", "")).strip()
+        if not name or len(name) > 40 or "\n" in name or "\r" in name or '"' in name:
+            errors.append("区域组名称不能为空、不能超过 40 字符且不能含双引号/换行")
+    if "strategy" in body:
+        if str(body.get("strategy", "")).strip() not in ("url-test", "fallback", "load-balance", "select"):
+            errors.append("转发方式必须为 url-test / fallback / load-balance / select")
+    if "filter_regex" in body:
+        rx = str(body.get("filter_regex", "")).strip()
+        if rx:
+            try:
+                re.compile(rx)
+            except re.error as exc:
+                errors.append("节点过滤正则语法错误: {}".format(exc))
+    return errors
 
 
 def sync_subscriptions_export(db, sync_env=True):
@@ -835,6 +873,45 @@ def fetch_clash_json(api_port, api_secret, path):
         return None
 
 
+def delete_clash_connection(api_port, api_secret, conn_id):
+    url = "http://127.0.0.1:{}/connections/{}".format(api_port, urllib.parse.quote(conn_id, safe=""))
+    req = urllib.request.Request(url, method="DELETE")
+    if api_secret:
+        req.add_header("Authorization", "Bearer {}".format(api_secret))
+    try:
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def poll_mihomo_connections_once():
+    """从 mihomo /connections 抓取当前连接快照并写入 SQLite proxy_records。"""
+    try:
+        env_data = read_env_dict()
+        api_port = env_data.get("API_PORT", "9090")
+        api_secret = env_data.get("API_SECRET", "")
+        data = fetch_clash_json(api_port, api_secret, "/connections")
+        if data is not None and isinstance(data.get("connections"), list):
+            db = get_db()
+            db.sync_connections(data["connections"])
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _start_connection_collector(interval=3):
+    def _loop():
+        while True:
+            poll_mihomo_connections_once()
+            time.sleep(interval)
+
+    t = threading.Thread(target=_loop, name="slipstream-conn-collector", daemon=True)
+    t.start()
+    return t
+
+
 def inspect_container(name):
     try:
         proc = subprocess.run(
@@ -1051,34 +1128,38 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"subscriptions": db.list_subscriptions()})
             return
 
-        m_sub_put = re.match(r"^/api/subscriptions/(\d+)$", path)
-        if m_sub_put:
-            sub_id = int(m_sub_put.group(1))
-            try:
-                body = self._read_json_body()
-            except Exception as exc:
-                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
-                return
+        if path == "/api/routing":
             db = get_db()
-            if not db.get_subscription(sub_id):
-                self._send_json(404, {"error": "订阅不存在"})
-                return
-            errors = validate_subscription_payload(body, partial=True)
-            if errors:
-                self._send_json(400, {"error": "；".join(errors)})
-                return
-            fields = {}
-            for k in ("name", "url", "fetch_mode", "fetch_proxy"):
-                if k in body:
-                    fields[k] = str(body[k]).strip()
-            if "enabled" in body:
-                fields["enabled"] = bool(body["enabled"])
-            if "priority" in body:
-                fields["priority"] = int(body["priority"])
-            updated = db.update_subscription(sub_id, fields)
-            sync_subscriptions_export(db, sync_env=True)
-            db.record_audit_log("update_subscription", True, 0, "更新机场: {}".format(updated["name"]))
-            self._send_json(200, {"ok": True, "subscription": updated})
+            self._send_json(
+                200,
+                {
+                    "regions": db.list_region_groups(),
+                    "services": db.list_service_routes(),
+                    "subscriptions": db.list_subscriptions(),
+                },
+            )
+            return
+
+        if path == "/api/proxy-records":
+            poll_mihomo_connections_once()
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            query = (qs.get("q", [""])[0] or "").strip()
+            source_ip = (qs.get("source_ip", [""])[0] or "").strip()
+            policy = (qs.get("policy", [""])[0] or "").strip()
+            active_only = (qs.get("active_only", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            try:
+                limit = max(1, min(500, int(qs.get("limit", ["200"])[0])))
+            except ValueError:
+                limit = 200
+            db = get_db()
+            payload = db.list_proxy_records(
+                query=query,
+                source_ip=source_ip,
+                policy=policy,
+                active_only=active_only,
+                limit=limit,
+            )
+            self._send_json(200, payload)
             return
 
         if path == "/api/config":
@@ -1128,6 +1209,67 @@ class AdminHandler(BaseHTTPRequestHandler):
             sync_subscriptions_export(db, sync_env=True)
             db.record_audit_log("update_subscription", True, 0, "更新机场: {}".format(updated["name"]))
             self._send_json(200, {"ok": True, "subscription": updated})
+            return
+
+        m_reg_put = re.match(r"^/api/routing/regions/(\d+)$", path)
+        if m_reg_put:
+            rid = int(m_reg_put.group(1))
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            db = get_db()
+            if not db.get_region_group(rid):
+                self._send_json(404, {"error": "区域组不存在"})
+                return
+            errors = validate_region_payload(body, partial=True)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            fields = {}
+            for k in ("name", "strategy", "filter_regex"):
+                if k in body:
+                    fields[k] = str(body[k]).strip()
+            for k in ("tolerance", "interval_sec", "priority"):
+                if k in body:
+                    fields[k] = int(body[k])
+            if "enabled" in body:
+                fields["enabled"] = bool(body["enabled"])
+            if "providers" in body and isinstance(body["providers"], list):
+                fields["providers"] = [str(p).strip() for p in body["providers"] if str(p).strip()]
+            try:
+                updated = db.update_region_group(rid, fields)
+            except Exception as exc:
+                self._send_json(400, {"error": "更新失败（可能名称重复）: {}".format(exc)})
+                return
+            sync_routing_export(db)
+            self._send_json(200, {"ok": True, "region": updated})
+            return
+
+        m_svc_put = re.match(r"^/api/routing/services/(\d+)$", path)
+        if m_svc_put:
+            sid = int(m_svc_put.group(1))
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            db = get_db()
+            if not db.get_service_route(sid):
+                self._send_json(404, {"error": "服务分流项不存在"})
+                return
+            fields = {}
+            for k in ("name", "description", "target", "ruleset_path", "ruleset_ip_path"):
+                if k in body:
+                    fields[k] = str(body[k]).strip()
+            if "enabled" in body:
+                fields["enabled"] = bool(body["enabled"])
+            if "priority" in body:
+                fields["priority"] = int(body["priority"])
+            updated = db.update_service_route(sid, fields)
+            sync_routing_export(db)
+            self._send_json(200, {"ok": True, "service": updated})
             return
 
         if path == "/api/config":
@@ -1233,6 +1375,38 @@ class AdminHandler(BaseHTTPRequestHandler):
             sync_subscriptions_export(db, sync_env=True)
             db.record_audit_log("create_subscription", True, 0, "新增机场: {}".format(created["name"]))
             self._send_json(201, {"ok": True, "subscription": created})
+            return
+
+        if path == "/api/routing/regions":
+            errors = validate_region_payload(body, partial=False)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            db = get_db()
+            try:
+                created = db.create_region_group(
+                    name=str(body.get("name", "")).strip(),
+                    strategy=str(body.get("strategy", "url-test")).strip() or "url-test",
+                    filter_regex=str(body.get("filter_regex", "")).strip(),
+                    providers=body.get("providers") if isinstance(body.get("providers"), list) else [],
+                    tolerance=int(body.get("tolerance", 50)),
+                    interval_sec=int(body.get("interval_sec", 300)),
+                    enabled=bool(body.get("enabled", True)),
+                    priority=int(body.get("priority", 100)),
+                )
+            except Exception as exc:
+                self._send_json(400, {"error": "创建失败（可能名称已存在）: {}".format(exc)})
+                return
+            sync_routing_export(db)
+            self._send_json(201, {"ok": True, "region": created})
+            return
+
+        if path == "/api/routing/reset-defaults":
+            db = get_db()
+            db.seed_default_routing_if_empty(force=True)
+            payload = sync_routing_export(db)
+            db.record_audit_log("reset_routing", True, 0, "已重置为业内推荐默认区域与服务分流配置")
+            self._send_json(200, {"ok": True, "regions": payload["regions"], "services": payload["services"]})
             return
 
         m_sub_test = re.match(r"^/api/subscriptions/(\d+)/test$", path)
@@ -1377,6 +1551,32 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
             return
 
+        m_reg_del = re.match(r"^/api/routing/regions/(\d+)$", path)
+        if m_reg_del:
+            rid = int(m_reg_del.group(1))
+            db = get_db()
+            if not db.get_region_group(rid):
+                self._send_json(404, {"error": "区域组不存在"})
+                return
+            db.delete_region_group(rid)
+            sync_routing_export(db)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/proxy-records":
+            db = get_db()
+            db.clear_proxy_records()
+            self._send_json(200, {"ok": True})
+            return
+
+        m_conn_del = re.match(r"^/api/connections/([A-Za-z0-9._-]+)$", path)
+        if m_conn_del:
+            conn_id = m_conn_del.group(1)
+            env_data = read_env_dict()
+            ok = delete_clash_connection(env_data.get("API_PORT", "9090"), env_data.get("API_SECRET", ""), conn_id)
+            self._send_json(200 if ok else 500, {"ok": ok})
+            return
+
         self._send_json(404, {"error": "Unknown API endpoint"})
 
 
@@ -1384,6 +1584,7 @@ def main():
     env_data = read_env_dict()
     bind_host = os.environ.get("SLIPSTREAM_ADMIN_HOST", "0.0.0.0")
     port = int(os.environ.get("SLIPSTREAM_ADMIN_PORT", env_data.get("ADMIN_PORT", "8081")))
+    _start_connection_collector(interval=3)
     server = ThreadingHTTPServer((bind_host, port), AdminHandler)
     sys.stderr.write("[slipstream-admin] Listening on http://{}:{}\n".format(bind_host, port))
     try:

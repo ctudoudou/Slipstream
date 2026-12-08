@@ -52,6 +52,71 @@ ACTIVE_SUB_URLS=()
 ACTIVE_SUB_MODES=()
 ACTIVE_SUB_PROXIES=()
 
+USE_ROUTING_JSON=0
+ROUTING_REGION_NAMES=()
+ROUTING_REGION_STRATEGIES=()
+ROUTING_REGION_FILTERS=()
+ROUTING_REGION_PROVIDERS=()
+ROUTING_REGION_TOLERANCES=()
+ROUTING_REGION_INTERVALS=()
+ROUTING_SVC_SLUGS=()
+ROUTING_SVC_NAMES=()
+ROUTING_SVC_RULESET_PATHS=()
+ROUTING_SVC_IP_PATHS=()
+ROUTING_SVC_TARGETS=()
+
+load_routing_config() {
+  local routing_file="${SLIPSTREAM_ROOT}/runtime/routing.json"
+  if [[ ! -f "$routing_file" ]]; then
+    USE_ROUTING_JSON=0
+    return 0
+  fi
+
+  USE_ROUTING_JSON=1
+  ROUTING_REGION_NAMES=()
+  ROUTING_REGION_STRATEGIES=()
+  ROUTING_REGION_FILTERS=()
+  ROUTING_REGION_PROVIDERS=()
+  ROUTING_REGION_TOLERANCES=()
+  ROUTING_REGION_INTERVALS=()
+  ROUTING_SVC_SLUGS=()
+  ROUTING_SVC_NAMES=()
+  ROUTING_SVC_RULESET_PATHS=()
+  ROUTING_SVC_IP_PATHS=()
+  ROUTING_SVC_TARGETS=()
+
+  local rname rstrat rfilter rprovs rtol rint
+  while IFS=$'\x1f' read -r rname rstrat rfilter rprovs rtol rint; do
+    [[ -n "$rname" ]] || continue
+    ROUTING_REGION_NAMES+=("$rname")
+    ROUTING_REGION_STRATEGIES+=("${rstrat:-url-test}")
+    ROUTING_REGION_FILTERS+=("$rfilter")
+    ROUTING_REGION_PROVIDERS+=("$rprovs")
+    ROUTING_REGION_TOLERANCES+=("${rtol:-50}")
+    ROUTING_REGION_INTERVALS+=("${rint:-300}")
+  done < <(jq -r '.regions[]? | select(.enabled == true) | [.name, (.strategy // "url-test"), (.filter_regex // ""), ((.providers // []) | join(",")), ((.tolerance // 50) | tostring), ((.interval_sec // 300) | tostring)] | join("\u001f")' "$routing_file" 2>/dev/null || true)
+
+  local sslug sname srpath sipath starget
+  while IFS=$'\x1f' read -r sslug sname srpath sipath starget; do
+    [[ -n "$sslug" && -n "$sname" ]] || continue
+    ROUTING_SVC_SLUGS+=("$sslug")
+    ROUTING_SVC_NAMES+=("$sname")
+    ROUTING_SVC_RULESET_PATHS+=("$srpath")
+    ROUTING_SVC_IP_PATHS+=("$sipath")
+    ROUTING_SVC_TARGETS+=("${starget:-Proxy}")
+  done < <(jq -r '.services[]? | select(.enabled == true) | [.slug, .name, (.ruleset_path // ""), (.ruleset_ip_path // ""), (.target // "Proxy")] | join("\u001f")' "$routing_file" 2>/dev/null || true)
+}
+
+svc_group_display_name() {
+  local slug="$1"
+  local name="$2"
+  if [[ "$slug" == "ai" ]]; then
+    printf 'AI'
+  else
+    printf '%s' "$name"
+  fi
+}
+
 load_active_subscriptions() {
   local subs_file="${SLIPSTREAM_ROOT}/runtime/subscriptions.json"
   if [[ ! -f "$subs_file" ]]; then
@@ -67,14 +132,14 @@ load_active_subscriptions() {
   ACTIVE_SUB_PROXIES=()
 
   local line slug name url mode proxy
-  while IFS=$'\t' read -r slug name url mode proxy; do
+  while IFS=$'\x1f' read -r slug name url mode proxy; do
     [[ -n "$slug" && -n "$url" ]] || continue
     ACTIVE_SUB_SLUGS+=("$slug")
     ACTIVE_SUB_NAMES+=("$name")
     ACTIVE_SUB_URLS+=("$url")
     ACTIVE_SUB_MODES+=("${mode:-auto}")
     ACTIVE_SUB_PROXIES+=("$proxy")
-  done < <(jq -r '.[] | select(.enabled == true) | [.slug, .name, .url, (.fetch_mode // "auto"), (.fetch_proxy // "")] | @tsv' "$subs_file" 2>/dev/null || true)
+  done < <(jq -r '.[] | select(.enabled == true) | [.slug, .name, .url, (.fetch_mode // "auto"), (.fetch_proxy // "")] | join("\u001f")' "$subs_file" 2>/dev/null || true)
 }
 
 sanitize_group_name() {
@@ -245,11 +310,18 @@ EOF
           ;;
         "proxy-groups:")
           in_skip_section=1
+          local all_proxy_candidates="${proxies_csv}"
+          local r_idx
+          if [[ "$USE_ROUTING_JSON" -eq 1 && "${#ROUTING_REGION_NAMES[@]}" -gt 0 ]]; then
+            for ((r_idx = 0; r_idx < ${#ROUTING_REGION_NAMES[@]}; r_idx++)); do
+              all_proxy_candidates="${all_proxy_candidates}, \"${ROUTING_REGION_NAMES[$r_idx]}\""
+            done
+          fi
           cat >> "$tmp_multi" <<EOF
 proxy-groups:
   - name: Proxy
     type: select
-    proxies: [${proxies_csv}, Manual, DIRECT]
+    proxies: [${all_proxy_candidates}, Manual, DIRECT]
 EOF
           for ((i = 0; i < ${#ACTIVE_SUB_SLUGS[@]}; i++)); do
             cat >> "$tmp_multi" <<EOF
@@ -262,10 +334,107 @@ EOF
     lazy: false
 EOF
           done
+          if [[ "$USE_ROUTING_JSON" -eq 1 && "${#ROUTING_REGION_NAMES[@]}" -gt 0 ]]; then
+            for ((r_idx = 0; r_idx < ${#ROUTING_REGION_NAMES[@]}; r_idx++)); do
+              local reg_uses=""
+              local raw_p="${ROUTING_REGION_PROVIDERS[$r_idx]}"
+              if [[ -n "$raw_p" ]]; then
+                local IFS=',' p_item
+                for p_item in $raw_p; do
+                  local s_check
+                  for s_check in "${ACTIVE_SUB_SLUGS[@]}"; do
+                    if [[ "$s_check" == "$p_item" ]]; then
+                      reg_uses="${reg_uses:+${reg_uses}, }${p_item}"
+                    fi
+                  done
+                done
+              fi
+              [[ -z "$reg_uses" ]] && reg_uses="${uses_csv}"
+              local r_strat="${ROUTING_REGION_STRATEGIES[$r_idx]}"
+              cat >> "$tmp_multi" <<EOF
+  - name: "${ROUTING_REGION_NAMES[$r_idx]}"
+    type: ${r_strat}
+    use: [${reg_uses}]
+    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+EOF
+              if [[ -n "${ROUTING_REGION_FILTERS[$r_idx]}" ]]; then
+                printf '    filter: "%s"\n' "${ROUTING_REGION_FILTERS[$r_idx]}" >> "$tmp_multi"
+              fi
+              case "$r_strat" in
+                url-test)
+                  cat >> "$tmp_multi" <<EOF
+    url: http://cp.cloudflare.com/generate_204
+    interval: ${ROUTING_REGION_INTERVALS[$r_idx]}
+    tolerance: ${ROUTING_REGION_TOLERANCES[$r_idx]}
+EOF
+                  ;;
+                fallback)
+                  cat >> "$tmp_multi" <<EOF
+    url: http://cp.cloudflare.com/generate_204
+    interval: ${ROUTING_REGION_INTERVALS[$r_idx]}
+    lazy: false
+EOF
+                  ;;
+                load-balance)
+                  cat >> "$tmp_multi" <<EOF
+    url: http://cp.cloudflare.com/generate_204
+    interval: ${ROUTING_REGION_INTERVALS[$r_idx]}
+    strategy: consistent-hashing
+EOF
+                  ;;
+              esac
+            done
+          fi
           cat >> "$tmp_multi" <<EOF
   - name: Manual
     type: select
     use: [${uses_csv}]
+EOF
+          if [[ "$USE_ROUTING_JSON" -eq 1 && "${#ROUTING_SVC_SLUGS[@]}" -gt 0 ]]; then
+            local s_idx
+            for ((s_idx = 0; s_idx < ${#ROUTING_SVC_SLUGS[@]}; s_idx++)); do
+              local sg_name
+              sg_name="$(svc_group_display_name "${ROUTING_SVC_SLUGS[$s_idx]}" "${ROUTING_SVC_NAMES[$s_idx]}")"
+              local starget="${ROUTING_SVC_TARGETS[$s_idx]}"
+              local -a cand_list=("$starget" "Proxy")
+              for ((r_idx = 0; r_idx < ${#ROUTING_REGION_NAMES[@]}; r_idx++)); do
+                cand_list+=("${ROUTING_REGION_NAMES[$r_idx]}")
+              done
+              for ((i = 0; i < ${#group_names[@]}; i++)); do
+                cand_list+=("${group_names[$i]}")
+              done
+              cand_list+=("DIRECT" "REJECT")
+              local -a uniq_cands=()
+              local c_item u_item exists
+              for c_item in "${cand_list[@]}"; do
+                [[ -n "$c_item" ]] || continue
+                exists=0
+                for u_item in "${uniq_cands[@]+"${uniq_cands[@]}"}"; do
+                  if [[ "$u_item" == "$c_item" ]]; then
+                    exists=1
+                    break
+                  fi
+                done
+                if [[ "$exists" -eq 0 ]]; then
+                  uniq_cands+=("$c_item")
+                fi
+              done
+              local svc_proxies_csv=""
+              for u_item in "${uniq_cands[@]}"; do
+                if [[ -n "$svc_proxies_csv" ]]; then
+                  svc_proxies_csv="${svc_proxies_csv}, \"${u_item}\""
+                else
+                  svc_proxies_csv="\"${u_item}\""
+                fi
+              done
+              cat >> "$tmp_multi" <<EOF
+  - name: "${sg_name}"
+    type: select
+    proxies: [${svc_proxies_csv}]
+EOF
+            done
+          else
+            cat >> "$tmp_multi" <<EOF
   - name: AI
     type: url-test
     use: [${uses_csv}]
@@ -274,6 +443,9 @@ EOF
     url: http://cp.cloudflare.com/generate_204
     interval: 300
     tolerance: 50
+EOF
+          fi
+          cat >> "$tmp_multi" <<EOF
   - name: Direct
     type: select
     proxies: [DIRECT]
@@ -281,8 +453,120 @@ EOF
           continue
           ;;
         "rule-providers:")
-          in_skip_section=0
-          printf '%s\n' "$line" >> "$tmp_multi"
+          if [[ "$USE_ROUTING_JSON" -eq 1 && "${#ROUTING_SVC_SLUGS[@]}" -gt 0 ]]; then
+            in_skip_section=1
+            cat >> "$tmp_multi" <<EOF
+rule-providers:
+  private:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/private.mrs"
+    path: ./ruleset/private.mrs
+    interval: 86400
+  cn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/cn.mrs"
+    path: ./ruleset/cn.mrs
+    interval: 86400
+  geolocation-not-cn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/geosite/geolocation-%21cn.mrs"
+    path: ./ruleset/geolocation-not-cn.mrs
+    interval: 86400
+  private-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    url: "${RULESET_BASE}/geoip/private.mrs"
+    path: ./ruleset/private-ip.mrs
+    interval: 86400
+  cn-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    url: "${RULESET_BASE}/geoip/cn.mrs"
+    path: ./ruleset/cn-ip.mrs
+    interval: 86400
+EOF
+            local s_idx
+            for ((s_idx = 0; s_idx < ${#ROUTING_SVC_SLUGS[@]}; s_idx++)); do
+              local sslug="${ROUTING_SVC_SLUGS[$s_idx]}"
+              if [[ -n "${ROUTING_SVC_RULESET_PATHS[$s_idx]}" ]]; then
+                cat >> "$tmp_multi" <<EOF
+  svc-${sslug}:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "${RULESET_BASE}/${ROUTING_SVC_RULESET_PATHS[$s_idx]}"
+    path: ./ruleset/svc-${sslug}.mrs
+    interval: 86400
+EOF
+              fi
+              if [[ -n "${ROUTING_SVC_IP_PATHS[$s_idx]}" ]]; then
+                cat >> "$tmp_multi" <<EOF
+  svc-${sslug}-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    url: "${RULESET_BASE}/${ROUTING_SVC_IP_PATHS[$s_idx]}"
+    path: ./ruleset/svc-${sslug}-ip.mrs
+    interval: 86400
+EOF
+              fi
+            done
+          else
+            in_skip_section=0
+            printf '%s\n' "$line" >> "$tmp_multi"
+          fi
+          continue
+          ;;
+        "rules:")
+          if [[ "$USE_ROUTING_JSON" -eq 1 && "${#ROUTING_SVC_SLUGS[@]}" -gt 0 ]]; then
+            in_skip_section=1
+            printf 'rules:\n' >> "$tmp_multi"
+            if [[ -f "$custom_rules_file" ]]; then
+              local rule_line
+              while IFS= read -r rule_line || [[ -n "$rule_line" ]]; do
+                rule_line="${rule_line%$'\r'}"
+                trimmed="${rule_line#"${rule_line%%[![:space:]]*}"}"
+                if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+                  continue
+                fi
+                printf '  %s\n' "$trimmed" >> "$tmp_multi"
+              done < "$custom_rules_file"
+            fi
+            cat >> "$tmp_multi" <<'EOF'
+  - DOMAIN,cp.cloudflare.com,Proxy
+  - RULE-SET,private,DIRECT
+  - RULE-SET,private-ip,DIRECT,no-resolve
+EOF
+            local s_idx
+            for ((s_idx = 0; s_idx < ${#ROUTING_SVC_SLUGS[@]}; s_idx++)); do
+              local sslug="${ROUTING_SVC_SLUGS[$s_idx]}"
+              local sg_name
+              sg_name="$(svc_group_display_name "$sslug" "${ROUTING_SVC_NAMES[$s_idx]}")"
+              if [[ -n "${ROUTING_SVC_RULESET_PATHS[$s_idx]}" ]]; then
+                printf '  - RULE-SET,svc-%s,%s\n' "$sslug" "$sg_name" >> "$tmp_multi"
+              fi
+              if [[ -n "${ROUTING_SVC_IP_PATHS[$s_idx]}" ]]; then
+                printf '  - RULE-SET,svc-%s-ip,%s,no-resolve\n' "$sslug" "$sg_name" >> "$tmp_multi"
+              fi
+            done
+            cat >> "$tmp_multi" <<'EOF'
+  - RULE-SET,cn,DIRECT
+  - RULE-SET,cn-ip,DIRECT,no-resolve
+  - RULE-SET,geolocation-not-cn,Proxy
+  - MATCH,Proxy
+EOF
+          else
+            in_skip_section=0
+            printf '%s\n' "$line" >> "$tmp_multi"
+          fi
           continue
           ;;
       esac
@@ -523,10 +807,24 @@ fetch_all_assets() {
 
   fetch_asset "${RULESET_BASE}/geosite/private.mrs" "${staging_dir}/ruleset/private.mrs" "mrs" "规则集 private.mrs"
   fetch_asset "${RULESET_BASE}/geosite/cn.mrs" "${staging_dir}/ruleset/cn.mrs" "mrs" "规则集 cn.mrs"
-  fetch_asset "${RULESET_BASE}/geosite/category-ai-%21cn.mrs" "${staging_dir}/ruleset/ai.mrs" "mrs" "规则集 ai.mrs"
   fetch_asset "${RULESET_BASE}/geosite/geolocation-%21cn.mrs" "${staging_dir}/ruleset/geolocation-not-cn.mrs" "mrs" "规则集 geolocation-not-cn.mrs"
   fetch_asset "${RULESET_BASE}/geoip/private.mrs" "${staging_dir}/ruleset/private-ip.mrs" "mrs" "规则集 private-ip.mrs"
   fetch_asset "${RULESET_BASE}/geoip/cn.mrs" "${staging_dir}/ruleset/cn-ip.mrs" "mrs" "规则集 cn-ip.mrs"
+
+  if [[ "$USE_ROUTING_JSON" -eq 1 && "$USE_SUBSCRIPTIONS_JSON" -eq 1 && "${#ACTIVE_SUB_SLUGS[@]}" -gt 0 && "${#ROUTING_SVC_SLUGS[@]}" -gt 0 ]]; then
+    local s_idx
+    for ((s_idx = 0; s_idx < ${#ROUTING_SVC_SLUGS[@]}; s_idx++)); do
+      local sslug="${ROUTING_SVC_SLUGS[$s_idx]}"
+      if [[ -n "${ROUTING_SVC_RULESET_PATHS[$s_idx]}" ]]; then
+        fetch_asset "${RULESET_BASE}/${ROUTING_SVC_RULESET_PATHS[$s_idx]}" "${staging_dir}/ruleset/svc-${sslug}.mrs" "mrs" "服务规则集 svc-${sslug}.mrs"
+      fi
+      if [[ -n "${ROUTING_SVC_IP_PATHS[$s_idx]}" ]]; then
+        fetch_asset "${RULESET_BASE}/${ROUTING_SVC_IP_PATHS[$s_idx]}" "${staging_dir}/ruleset/svc-${sslug}-ip.mrs" "mrs" "服务 IP 规则集 svc-${sslug}-ip.mrs"
+      fi
+    done
+  else
+    fetch_asset "${RULESET_BASE}/geosite/category-ai-%21cn.mrs" "${staging_dir}/ruleset/ai.mrs" "mrs" "规则集 ai.mrs"
+  fi
 }
 
 verify_staging_assets() {
@@ -534,11 +832,20 @@ verify_staging_assets() {
   local -a required_files=(
     "${staging_dir}/ruleset/private.mrs"
     "${staging_dir}/ruleset/cn.mrs"
-    "${staging_dir}/ruleset/ai.mrs"
     "${staging_dir}/ruleset/geolocation-not-cn.mrs"
     "${staging_dir}/ruleset/private-ip.mrs"
     "${staging_dir}/ruleset/cn-ip.mrs"
   )
+  if [[ "$USE_ROUTING_JSON" -eq 1 && "$USE_SUBSCRIPTIONS_JSON" -eq 1 && "${#ACTIVE_SUB_SLUGS[@]}" -gt 0 && "${#ROUTING_SVC_SLUGS[@]}" -gt 0 ]]; then
+    local s_idx
+    for ((s_idx = 0; s_idx < ${#ROUTING_SVC_SLUGS[@]}; s_idx++)); do
+      local sslug="${ROUTING_SVC_SLUGS[$s_idx]}"
+      [[ -n "${ROUTING_SVC_RULESET_PATHS[$s_idx]}" ]] && required_files+=("${staging_dir}/ruleset/svc-${sslug}.mrs")
+      [[ -n "${ROUTING_SVC_IP_PATHS[$s_idx]}" ]] && required_files+=("${staging_dir}/ruleset/svc-${sslug}-ip.mrs")
+    done
+  else
+    required_files+=("${staging_dir}/ruleset/ai.mrs")
+  fi
   if [[ "$USE_SUBSCRIPTIONS_JSON" -eq 1 ]]; then
     local slug
     for slug in "${ACTIVE_SUB_SLUGS[@]+"${ACTIVE_SUB_SLUGS[@]}"}"; do
@@ -713,6 +1020,7 @@ main() {
 
   log_info "正在渲染 mihomo 配置模板..."
   load_active_subscriptions
+  load_routing_config
   render_config "${staging_dir}/config.yaml"
 
   if [[ "$SKIP_FETCH" -eq 0 ]]; then

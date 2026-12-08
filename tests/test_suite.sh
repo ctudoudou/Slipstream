@@ -656,13 +656,59 @@ assert len(exported) == 3
 assert db.get_subscription(s1["id"])["name"] == "主力机场"
 db.update_subscription_test_result(s1["id"], {"ok": True, "elapsed_ms": 230, "node_count": 42})
 assert db.get_subscription(s1["id"])["last_node_count"] == 42
+
+# 测试代理记录采集、活跃/已结束状态迁移、按来源设备/策略/关键词筛选与清空
+db.sync_connections([
+    {
+        "id": "conn-1",
+        "metadata": {"sourceIP": "192.168.8.50", "host": "github.com", "destinationIP": "140.82.114.4", "destinationPort": "443", "network": "tcp", "type": "TUN"},
+        "upload": 100, "download": 2048, "start": "2026-12-09T00:05:00Z",
+        "chains": ["HK-01", "Auto-主力机场", "Proxy"], "rule": "RuleSet", "rulePayload": "geolocation-not-cn"
+    },
+    {
+        "id": "conn-2",
+        "metadata": {"sourceIP": "192.168.8.60", "host": "qq.com", "destinationIP": "14.215.177.38", "destinationPort": "443", "network": "tcp", "type": "TUN"},
+        "upload": 50, "download": 512, "start": "2026-12-09T00:05:01Z",
+        "chains": ["DIRECT"], "rule": "RuleSet", "rulePayload": "cn"
+    }
+])
+pr_all = db.list_proxy_records()
+assert pr_all["stats"]["total"] == 2 and pr_all["stats"]["active_count"] == 2
+assert len(pr_all["sources"]) == 2
+pr_filtered = db.list_proxy_records(source_ip="192.168.8.50", policy="Proxy", query="github")
+assert len(pr_filtered["records"]) == 1 and pr_filtered["records"][0]["rule_payload"] == "geolocation-not-cn"
+# 模拟 conn-2 关闭，仅剩 conn-1 活跃
+db.sync_connections([
+    {
+        "id": "conn-1",
+        "metadata": {"sourceIP": "192.168.8.50", "host": "github.com", "destinationIP": "140.82.114.4", "destinationPort": "443", "network": "tcp", "type": "TUN"},
+        "upload": 200, "download": 4096, "start": "2026-12-09T00:05:00Z",
+        "chains": ["HK-01", "Auto-主力机场", "Proxy"], "rule": "RuleSet", "rulePayload": "geolocation-not-cn"
+    }
+])
+pr_active = db.list_proxy_records(active_only=True)
+assert len(pr_active["records"]) == 1 and pr_active["records"][0]["download"] == 4096
+db.clear_proxy_records()
+assert db.list_proxy_records()["stats"]["total"] == 0
+
+# 测试区域转发组与服务分流预置及自定义修改 + routing.json 导出
+regions = db.list_region_groups()
+services = db.list_service_routes()
+assert len(regions) >= 5 and len(services) >= 6, "default routing seeded"
+kr = db.create_region_group("🇰🇷 韩国", strategy="load-balance", filter_regex="(?i)(韩|KR)", providers=["sub_1"], priority=55)
+assert db.get_region_group(kr["id"])["strategy"] == "load-balance"
+server.sync_routing_export(db)
+assert os.path.isfile(os.path.join("${WS_SETUP}", "runtime", "routing.json"))
 PYEOF
   pass "webui/server.py SQLite 多机场、订阅解析、规则体检修复与命中预览全部通过"
 fi
 
-# 8.5 验证多机场 subscriptions.json 渲染到 config.yaml（仅渲染启用的 2 个机场，跳过停用机场）
+# 8.5 验证多机场 + 区域策略组 + 业务服务分流渲染到 config.yaml
 cp -f "${WS_UPD}/runtime/providers/primary.yaml" "${WS_SETUP}/runtime/providers/sub_1.yaml"
 cp -f "${WS_UPD}/runtime/providers/primary.yaml" "${WS_SETUP}/runtime/providers/sub_2.yaml"
+for sf in svc-ai.mrs svc-youtube.mrs svc-netflix.mrs svc-telegram.mrs svc-telegram-ip.mrs svc-github.mrs svc-google.mrs svc-apple.mrs; do
+  printf '0123456789abcdef0123456789abcdef' > "${WS_SETUP}/runtime/ruleset/${sf}"
+done
 PATH="${WS_SETUP}/bin:${PATH}" \
   SLIPSTREAM_ROOT="$WS_SETUP" \
   SLIPSTREAM_SKIP_ROOT_CHECK=1 \
@@ -674,7 +720,12 @@ assert_contains "$multi_cfg" 'path: ./providers/sub_1.yaml' "多机场渲染注�
 assert_contains "$multi_cfg" 'path: ./providers/sub_2.yaml' "多机场渲染注入 sub_2 provider"
 assert_not_contains "$multi_cfg" 'sub_3.yaml' "多机场渲染跳过已停用的机场"
 assert_contains "$multi_cfg" '"Auto-主力机场", "Auto-日本专线"' "多机场 Proxy 组按优先级包含全部启用机场"
-assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual/AI 组汇总全部启用机场"
+assert_contains "$multi_cfg" 'name: "🇭🇰 香港"' "区域策略组渲染香港 url-test 组"
+assert_contains "$multi_cfg" 'name: "🇰🇷 韩国"' "区域策略组渲染自定义韩国 load-balance 组"
+assert_contains "$multi_cfg" 'strategy: consistent-hashing' "load-balance 区域组配置一致性哈希"
+assert_contains "$multi_cfg" 'RULE-SET,svc-netflix,Netflix' "业务服务分流规则注入 Netflix"
+assert_contains "$multi_cfg" 'RULE-SET,svc-telegram-ip,Telegram,no-resolve' "业务服务分流规则注入 Telegram IP"
+assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual 组汇总全部启用机场"
 
 # 8.6 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）
 loaded_sub="$(SLIPSTREAM_ROOT="$WS_SETUP" bash -c 'source "${SLIPSTREAM_ROOT}/scripts/lib/common.sh"; load_env; printf "%s" "$SUB_URL_PRIMARY"')"
