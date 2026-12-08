@@ -190,10 +190,13 @@ export default function SubscriptionPage({ config, onSaved, onLog, onUnauthorize
         res.ok
       );
       if (res.ok) {
-        message.success(applyNow ? `配置已生效（用时 ${elapsed}）` : '已保存到 .env');
+        message.success(applyNow ? `配置已保存并生效（用时 ${elapsed}）` : '已保存到 .env');
+        await onSaved();
+      } else if (res.data.saved) {
+        message.warning('机场订阅已保存到 .env，但应用热重载未成功，请查看执行日志');
         await onSaved();
       } else {
-        message.error(res.data.error || '应用配置失败，已保留现网原配置');
+        message.error(res.data.error || '保存失败，请查看执行日志');
       }
     } catch (err) {
       if (err?.errorFields) return;

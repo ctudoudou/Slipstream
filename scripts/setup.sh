@@ -169,10 +169,26 @@ detect_default_gateway() {
   echo ""
 }
 
+format_env_val() {
+  local val="$1"
+  if [[ -z "$val" ]]; then
+    printf ''
+    return 0
+  fi
+  if [[ "$val" =~ [\&\;\|\`\$\(\)\<\>\?\*\[\]\#[:space:]\"\'\\] ]]; then
+    local escaped="${val//\'/\'\\\'\'}"
+    printf "'%s'" "$escaped"
+  else
+    printf '%s' "$val"
+  fi
+}
+
 set_env_kv() {
   local env_file="$1"
   local key="$2"
   local val="$3"
+  local formatted
+  formatted="$(format_env_val "$val")"
   local tmp_file="${env_file}.tmp.$$"
   local found=0
   local line
@@ -181,7 +197,7 @@ set_env_kv() {
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     if [[ "$line" == "${key}="* ]]; then
-      printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
+      printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
       found=1
     else
       printf '%s\n' "$line" >> "$tmp_file"
@@ -189,7 +205,7 @@ set_env_kv() {
   done < "$env_file"
 
   if [[ "$found" -eq 0 ]]; then
-    printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
+    printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
   fi
 
   chmod 600 "$tmp_file"

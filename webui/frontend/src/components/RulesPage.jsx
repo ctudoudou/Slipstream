@@ -63,11 +63,12 @@ const PRESET_TEMPLATES = [
   { label: '屏蔽广告域名', line: '- DOMAIN-SUFFIX,ads.example.com,REJECT' },
 ];
 
-export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }) {
-  const [raw, setRaw] = useState(initialRaw || '');
+export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, onUnauthorized }) {
   const [validation, setValidation] = useState(null);
   const [validating, setValidating] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const isDirty = (raw || '') !== (savedRaw || '');
 
   // 快速添加规则表单状态
   const [newType, setNewType] = useState('DOMAIN-SUFFIX');
@@ -99,17 +100,13 @@ export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }
   );
 
   useEffect(() => {
-    setRaw(initialRaw || '');
-    if (initialRaw !== undefined) {
-      runValidate(initialRaw || '');
-    }
-  }, [initialRaw, runValidate]);
+    runValidate(raw || '');
+  }, [raw, runValidate]);
 
   const appendRuleLine = (line) => {
-    const base = raw.trimEnd();
+    const base = (raw || '').trimEnd();
     const updated = base ? `${base}\n${line}\n` : `${line}\n`;
-    setRaw(updated);
-    runValidate(updated);
+    onChangeRaw(updated);
   };
 
   const handleAddRule = () => {
@@ -121,21 +118,19 @@ export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }
     const extra = newType === 'IP-CIDR' ? ',no-resolve' : '';
     appendRuleLine(`- ${newType},${v},${newPolicy}${extra}`);
     setNewValue('');
-    message.success('已添加规则，记得点击「保存并生效」');
+    message.info('已加入待保存列表，请点击右上角「保存并快速生效」或「仅保存」');
   };
 
   const handleDeleteRule = (lineNumber) => {
-    const lines = raw.split(/\r?\n/);
+    const lines = (raw || '').split(/\r?\n/);
     const next = lines.filter((_, idx) => idx + 1 !== lineNumber).join('\n');
-    setRaw(next);
-    runValidate(next);
+    onChangeRaw(next);
   };
 
   const handleAutoFix = () => {
     if (!validation?.fixed_raw) return;
-    setRaw(validation.fixed_raw);
-    runValidate(validation.fixed_raw);
-    message.success('已自动修复格式问题并去重，请核对后保存生效');
+    onChangeRaw(validation.fixed_raw);
+    message.success('已自动修复格式问题并去重，请点击保存按钮落盘');
   };
 
   const handlePreview = async (customTarget) => {
@@ -160,21 +155,28 @@ export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (applyNow = true) => {
     setSaving(true);
     try {
       const res = await apiRequest('/api/config', {
         method: 'PUT',
-        body: { custom_rules: raw, apply: true, skip_fetch: true },
+        body: { custom_rules: raw, apply: applyNow, skip_fetch: true },
         onUnauthorized,
       });
       const elapsed = formatDuration(res.data.elapsed_ms);
-      onLog(`保存自定义规则并重载（用时 ${elapsed}）`, res.data.output || res.data.error || '完成', res.ok);
+      onLog(
+        applyNow ? `保存自定义规则并重载（用时 ${elapsed}）` : '保存自定义规则',
+        res.data.output || res.data.error || '完成',
+        res.ok
+      );
       if (res.ok) {
-        message.success(`自定义规则已生效（用时 ${elapsed}）`);
+        message.success(applyNow ? `自定义规则已保存并生效（用时 ${elapsed}）` : '自定义规则已保存到磁盘');
+        await onSaved();
+      } else if (res.data.saved) {
+        message.warning('规则已保存到 config/custom-rules.yaml，但热重载未成功，请查看执行日志');
         await onSaved();
       } else {
-        message.error('保存生效失败，请查看执行日志');
+        message.error(res.data.error || '保存失败，请查看执行日志');
       }
     } catch (err) {
       if (err.message !== '鉴权失败') message.error(err.message);
@@ -282,9 +284,14 @@ export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }
       </Card>
 
       <Card
-        title="自定义规则配置、体检与修复"
-        extra={
+        title={
           <Space>
+            <span>自定义规则配置、体检与修复</span>
+            {isDirty && <Tag color="orange">有未保存更改</Tag>}
+          </Space>
+        }
+        extra={
+          <Space wrap>
             <Button icon={<BugOutlined />} loading={validating} onClick={() => runValidate(raw)}>
               重新体检
             </Button>
@@ -293,7 +300,15 @@ export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }
                 一键修复 ({validation.issue_count})
               </Button>
             )}
-            <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>
+            {isDirty && (
+              <Button onClick={() => onChangeRaw(savedRaw || '')}>
+                撤销更改
+              </Button>
+            )}
+            <Button loading={saving} onClick={() => handleSave(false)}>
+              仅保存
+            </Button>
+            <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={() => handleSave(true)}>
               保存并快速生效
             </Button>
           </Space>
@@ -405,7 +420,7 @@ export default function RulesPage({ initialRaw, onSaved, onLog, onUnauthorized }
               children: (
                 <TextArea
                   value={raw}
-                  onChange={(e) => setRaw(e.target.value)}
+                  onChange={(e) => onChangeRaw(e.target.value)}
                   onBlur={() => runValidate(raw)}
                   rows={14}
                   style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13 }}

@@ -55,7 +55,8 @@ export default function App() {
   const [activeKey, setActiveKey] = useState('overview');
   const [status, setStatus] = useState(null);
   const [config, setConfig] = useState(null);
-  const [customRules, setCustomRules] = useState('');
+  const [savedCustomRules, setSavedCustomRules] = useState('');
+  const [draftCustomRules, setDraftCustomRules] = useState('');
 
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [logTitle, setLogTitle] = useState('执行日志');
@@ -76,7 +77,9 @@ export default function App() {
       if (sRes.ok) setStatus(sRes.data);
       if (cRes.ok) {
         setConfig(cRes.data.config || {});
-        setCustomRules(cRes.data.custom_rules || '');
+        const rulesText = cRes.data.custom_rules || '';
+        setSavedCustomRules(rulesText);
+        setDraftCustomRules(rulesText);
       }
     } catch (_) {
       // handled in apiRequest
@@ -282,46 +285,48 @@ export default function App() {
                 />
               )}
 
-              {activeKey === 'overview' && (
+              <div style={{ display: activeKey === 'overview' ? 'block' : 'none' }}>
                 <OverviewPage
                   status={status}
                   onRefresh={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}
                 />
-              )}
-              {activeKey === 'sub' && (
+              </div>
+              <div style={{ display: activeKey === 'sub' ? 'block' : 'none' }}>
                 <SubscriptionPage
                   config={config}
                   onSaved={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}
                 />
-              )}
-              {activeKey === 'rules' && (
+              </div>
+              <div style={{ display: activeKey === 'rules' ? 'block' : 'none' }}>
                 <RulesPage
-                  initialRaw={customRules}
+                  raw={draftCustomRules}
+                  savedRaw={savedCustomRules}
+                  onChangeRaw={setDraftCustomRules}
                   onSaved={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}
                 />
-              )}
-              {activeKey === 'notify' && (
+              </div>
+              <div style={{ display: activeKey === 'notify' ? 'block' : 'none' }}>
                 <NotifyPage
                   config={config}
                   onSaved={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}
                 />
-              )}
-              {activeKey === 'backups' && (
+              </div>
+              <div style={{ display: activeKey === 'backups' ? 'block' : 'none' }}>
                 <BackupsPage
                   backups={status?.backups}
                   onRolledBack={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}
                 />
-              )}
+              </div>
             </Content>
           </Layout>
 

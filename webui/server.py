@@ -16,16 +16,37 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
+WEBUI_DIR = os.path.dirname(os.path.abspath(__file__))
+if WEBUI_DIR not in sys.path:
+    sys.path.insert(0, WEBUI_DIR)
+from db import SlipstreamDB
+
 ROOT_DIR = os.environ.get(
     "SLIPSTREAM_ROOT",
-    os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")),
+    os.path.abspath(os.path.join(WEBUI_DIR, "..")),
 )
 ENV_FILE = os.path.join(ROOT_DIR, ".env")
 CUSTOM_RULES_FILE = os.path.join(ROOT_DIR, "config", "custom-rules.yaml")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
-WEBUI_DIR = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(WEBUI_DIR, "dist")
 FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
+
+_DB_INSTANCE = None
+
+
+def get_db():
+    global _DB_INSTANCE
+    db_path = os.environ.get("SLIPSTREAM_DB_PATH", os.path.join(ROOT_DIR, "runtime", "slipstream.db"))
+    if _DB_INSTANCE is None or _DB_INSTANCE.db_path != db_path:
+        _DB_INSTANCE = SlipstreamDB(db_path)
+        env_data = read_env_dict()
+        editable_defaults = {k: env_data.get(k, "") for k in EDITABLE_ENV_KEYS}
+        rules_text = ""
+        if os.path.isfile(CUSTOM_RULES_FILE):
+            with open(CUSTOM_RULES_FILE, "r", encoding="utf-8") as fh:
+                rules_text = fh.read()
+        _DB_INSTANCE.bootstrap_if_empty(editable_defaults, rules_text)
+    return _DB_INSTANCE
 
 EDITABLE_ENV_KEYS = (
     "SUB_URL_PRIMARY",
@@ -114,6 +135,15 @@ def read_env_dict():
     return data
 
 
+def _format_env_value(val):
+    val = str(val)
+    if val == "":
+        return ""
+    if re.search(r"""[&;|`$()<>?*\[\]#\s"'\\]""", val):
+        return "'" + val.replace("'", "'\\''") + "'"
+    return val
+
+
 def write_env_updates(updates):
     lines = []
     if os.path.isfile(ENV_FILE):
@@ -127,12 +157,12 @@ def write_env_updates(updates):
         if stripped and not stripped.startswith("#") and "=" in stripped:
             k = stripped.split("=", 1)[0].strip()
             if k in remaining:
-                new_lines.append("{}={}".format(k, remaining.pop(k)))
+                new_lines.append("{}={}".format(k, _format_env_value(remaining.pop(k))))
                 continue
         new_lines.append(line)
 
     for k, v in remaining.items():
-        new_lines.append("{}={}".format(k, v))
+        new_lines.append("{}={}".format(k, _format_env_value(v)))
 
     tmp_path = "{}.tmp.{}".format(ENV_FILE, os.getpid())
     with open(tmp_path, "w", encoding="utf-8") as fh:
@@ -926,7 +956,9 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/status":
+            db = get_db()
             env_data = read_env_dict()
+            db_settings = db.get_settings()
             api_port = env_data.get("API_PORT", "9090")
             api_secret = env_data.get("API_SECRET", "")
             ver_obj = fetch_clash_json(api_port, api_secret, "/version") or {}
@@ -936,16 +968,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                 if info and "now" in info:
                     groups[grp] = info["now"]
 
+            sub_primary = db_settings.get("SUB_URL_PRIMARY") or env_data.get("SUB_URL_PRIMARY", "")
             self._send_json(
                 200,
                 {
                     "version": read_version(),
+                    "storage": "sqlite",
                     "mihomo_version": ver_obj.get("version", "offline"),
                     "mihomo_image": env_data.get("MIHOMO_IMAGE", ""),
                     "webui_port": env_data.get("WEBUI_PORT", "8080"),
                     "api_port": api_port,
                     "admin_port": env_data.get("ADMIN_PORT", "8081"),
-                    "subscription_configured": bool(env_data.get("SUB_URL_PRIMARY", "")),
+                    "subscription_configured": bool(sub_primary),
                     "containers": {
                         "slipstream-core": inspect_container("slipstream-core"),
                         "slipstream-ui": inspect_container("slipstream-ui"),
@@ -954,18 +988,19 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "health_state": read_health_state(),
                     "update_status": read_update_status(),
                     "backups": list_backups(),
+                    "subscription_tests": db.list_subscription_tests(10),
+                    "audit_logs": db.list_audit_logs(10),
                 },
             )
             return
 
         if path == "/api/config":
+            db = get_db()
             env_data = read_env_dict()
-            cfg = {k: env_data.get(k, "") for k in EDITABLE_ENV_KEYS}
-            custom_rules = ""
-            if os.path.isfile(CUSTOM_RULES_FILE):
-                with open(CUSTOM_RULES_FILE, "r", encoding="utf-8") as fh:
-                    custom_rules = fh.read()
-            self._send_json(200, {"config": cfg, "custom_rules": custom_rules})
+            db_settings = db.get_settings()
+            cfg = {k: db_settings.get(k, env_data.get(k, "")) for k in EDITABLE_ENV_KEYS}
+            custom_rules = db.get_custom_rules()
+            self._send_json(200, {"config": cfg, "custom_rules": custom_rules, "storage": "sqlite"})
             return
 
         self._send_json(404, {"error": "Unknown API endpoint"})
@@ -985,9 +1020,11 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
                 return
 
+            db = get_db()
             cfg = body.get("config")
             if isinstance(cfg, dict):
                 merged = read_env_dict()
+                merged.update(db.get_settings())
                 for k in EDITABLE_ENV_KEYS:
                     if k in cfg:
                         merged[k] = str(cfg[k]).strip()
@@ -997,27 +1034,52 @@ class AdminHandler(BaseHTTPRequestHandler):
                     return
                 updates = {k: merged[k] for k in EDITABLE_ENV_KEYS if k in cfg}
                 if updates:
+                    db.set_settings(updates)
                     write_env_updates(updates)
 
+            saved_rules = None
             if "custom_rules" in body and isinstance(body["custom_rules"], str):
+                db.set_custom_rules(body["custom_rules"])
+                os.makedirs(os.path.dirname(CUSTOM_RULES_FILE), exist_ok=True)
                 tmp_rules = "{}.tmp.{}".format(CUSTOM_RULES_FILE, os.getpid())
                 with open(tmp_rules, "w", encoding="utf-8") as fh:
                     fh.write(body["custom_rules"])
                 os.replace(tmp_rules, CUSTOM_RULES_FILE)
+                saved_rules = body["custom_rules"]
 
             apply_now = bool(body.get("apply", True))
             skip_fetch = bool(body.get("skip_fetch", False))
             if not apply_now:
-                self._send_json(200, {"ok": True, "elapsed_ms": 0, "output": "配置已保存（未触发重载）"})
+                db.record_audit_log("save_config", True, 0, "配置已写入 SQLite 并同步至磁盘")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "saved": True,
+                        "storage": "sqlite",
+                        "custom_rules": saved_rules,
+                        "elapsed_ms": 0,
+                        "output": "配置已写入 SQLite 并同步至磁盘（未触发重载）",
+                    },
+                )
                 return
 
             cmd = [os.path.join(ROOT_DIR, "scripts", "update.sh")]
             if skip_fetch:
                 cmd.append("--skip-fetch")
             rc, out, elapsed_ms = run_script(cmd)
+            db.record_audit_log("save_and_apply", rc == 0, elapsed_ms, out)
             self._send_json(
                 200 if rc == 0 else 500,
-                {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+                {
+                    "ok": rc == 0,
+                    "saved": True,
+                    "storage": "sqlite",
+                    "custom_rules": saved_rules,
+                    "returncode": rc,
+                    "elapsed_ms": elapsed_ms,
+                    "output": out,
+                },
             )
             return
 
@@ -1038,12 +1100,15 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/actions/test-subscription":
+            db = get_db()
             env_data = read_env_dict()
+            db_settings = db.get_settings()
             url = str(body.get("url", "")).strip()
-            fetch_mode = str(body.get("fetch_mode", env_data.get("SUB_FETCH_MODE", "auto"))).strip()
-            fetch_proxy = str(body.get("fetch_proxy", env_data.get("SUB_FETCH_PROXY", ""))).strip()
+            fetch_mode = str(body.get("fetch_mode", db_settings.get("SUB_FETCH_MODE", env_data.get("SUB_FETCH_MODE", "auto")))).strip()
+            fetch_proxy = str(body.get("fetch_proxy", db_settings.get("SUB_FETCH_PROXY", env_data.get("SUB_FETCH_PROXY", "")))).strip()
             mixed_port = env_data.get("MIXED_PORT", "7890")
             result = test_subscription_url(url, fetch_mode=fetch_mode, fetch_proxy=fetch_proxy, mixed_port=mixed_port)
+            db.record_subscription_test(url, result)
             self._send_json(200 if result.get("ok") else 422, result)
             return
 

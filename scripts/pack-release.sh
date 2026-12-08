@@ -168,6 +168,7 @@ main() {
   cp -f "${SLIPSTREAM_ROOT}/systemd/"* "${bundle_root}/systemd/"
   if [[ -d "${SLIPSTREAM_ROOT}/webui" ]]; then
     cp -f "${SLIPSTREAM_ROOT}/webui/server.py" "${bundle_root}/webui/"
+    [[ -f "${SLIPSTREAM_ROOT}/webui/db.py" ]] && cp -f "${SLIPSTREAM_ROOT}/webui/db.py" "${bundle_root}/webui/"
     [[ -f "${SLIPSTREAM_ROOT}/webui/index.html" ]] && cp -f "${SLIPSTREAM_ROOT}/webui/index.html" "${bundle_root}/webui/"
     if [[ -d "${SLIPSTREAM_ROOT}/webui/dist" ]]; then
       cp -R "${SLIPSTREAM_ROOT}/webui/dist" "${bundle_root}/webui/dist"

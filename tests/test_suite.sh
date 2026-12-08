@@ -440,6 +440,7 @@ cp -f "${REPO_ROOT}/VERSION" "${WS_PACK}/"
 mkdir -p "${WS_PACK}/systemd" "${WS_PACK}/tests" "${WS_PACK}/webui"
 cp -f "${REPO_ROOT}/systemd/"* "${WS_PACK}/systemd/"
 cp -f "${REPO_ROOT}/webui/server.py" "${WS_PACK}/webui/"
+cp -f "${REPO_ROOT}/webui/db.py" "${WS_PACK}/webui/"
 cp -f "${REPO_ROOT}/webui/index.html" "${WS_PACK}/webui/"
 cp -R "${REPO_ROOT}/webui/dist" "${WS_PACK}/webui/dist"
 
@@ -515,6 +516,7 @@ assert_contains "$(cat "$LOAD_DOCKER_LOG")" "load -i ${BUNDLE_DIR}/offline/image
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/ruleset/cn.mrs" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线规则集到 runtime"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/runtime/providers/primary.yaml" ]] && echo 1 || echo 0 )" "init-vm.sh 自动预置离线主订阅到 runtime"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/webui/server.py" ]] && echo 1 || echo 0 )" "zip 内包含 Web 管理控制台"
+assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/webui/db.py" ]] && echo 1 || echo 0 )" "zip 内包含 SQLite 存储模块"
 assert_eq "1" "$( [[ -s "${BUNDLE_DIR}/webui/dist/index.html" ]] && echo 1 || echo 0 )" "zip 内包含 Ant Design 构建产物"
 
 echo "=== 8. 无订阅待配置模式、setup.sh、check-update.sh 与 Web 控制台测试 ==="
@@ -573,13 +575,25 @@ assert_eq "true" "$(jq -r '.slipstream_has_update' "$UPD_STATE")" "check-update.
 
 # 8.4 webui/server.py 语法与核心配置读写校验测试
 if command -v python3 >/dev/null 2>&1; then
-  python3 -m py_compile "${REPO_ROOT}/webui/server.py"
-  pass "python3 -m py_compile webui/server.py"
+  python3 -m py_compile "${REPO_ROOT}/webui/db.py" "${REPO_ROOT}/webui/server.py"
+  pass "python3 -m py_compile webui/db.py & webui/server.py"
 
   SLIPSTREAM_ROOT="$WS_SETUP" python3 - <<PYEOF
 import os, sys
 sys.path.insert(0, "${REPO_ROOT}/webui")
 import server
+
+# 测试 SQLite 初始化、配置持久化、规则持久化与测试/审计记录
+db = server.get_db()
+assert os.path.isfile(os.path.join("${WS_SETUP}", "runtime", "slipstream.db")), "sqlite db created"
+db.set_settings({"SUB_URL_PRIMARY": "https://airport.example/sub?token=abc&flag=clash&sub=3"})
+assert db.get_settings()["SUB_URL_PRIMARY"] == "https://airport.example/sub?token=abc&flag=clash&sub=3"
+db.set_custom_rules("- DOMAIN-SUFFIX,nas.lan,DIRECT\n")
+assert "nas.lan" in db.get_custom_rules()
+db.record_subscription_test("https://airport.example/sub", {"ok": True, "via": "direct", "http_code": "200", "elapsed_ms": 120, "node_count": 5, "node_types": {"ss": 5}})
+assert len(db.list_subscription_tests()) == 1 and db.list_subscription_tests()[0]["node_count"] == 5
+db.record_audit_log("save_config", True, 50, "ok")
+assert len(db.list_audit_logs()) == 1
 
 errs_bad = server.validate_config_payload({"SUB_URL_PRIMARY": "ftp://bad", "SUB_FETCH_MODE": "auto", "IPV6_ENABLE": "false", "NOTIFY_TYPE": "none"})
 assert len(errs_bad) > 0, "should reject non-http sub url"
@@ -587,9 +601,9 @@ assert len(errs_bad) > 0, "should reject non-http sub url"
 errs_ok = server.validate_config_payload({"SUB_URL_PRIMARY": "https://airport.example/sub", "SUB_FETCH_MODE": "auto", "IPV6_ENABLE": "false", "NOTIFY_TYPE": "none"})
 assert len(errs_ok) == 0, f"unexpected errors: {errs_ok}"
 
-server.write_env_updates({"SUB_URL_PRIMARY": "https://airport.example/sub"})
+server.write_env_updates({"SUB_URL_PRIMARY": "https://airport.example/sub?token=abc&flag=clash&sub=3"})
 reloaded = server.read_env_dict()
-assert reloaded["SUB_URL_PRIMARY"] == "https://airport.example/sub", "env update persisted"
+assert reloaded["SUB_URL_PRIMARY"] == "https://airport.example/sub?token=abc&flag=clash&sub=3", "env update with & persisted"
 expected_ver = open("${REPO_ROOT}/VERSION", encoding="utf-8").read().strip()
 assert server.read_version() == expected_ver, f"version mismatch: {server.read_version()} != {expected_ver}"
 
@@ -635,6 +649,10 @@ assert m4["source"] == "builtin" and m4["policy"] == "Proxy"
 PYEOF
   pass "webui/server.py 订阅解析、规则体检修复与命中预览全部通过"
 fi
+
+# 8.5 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）
+loaded_sub="$(SLIPSTREAM_ROOT="$WS_SETUP" bash -c 'source "${SLIPSTREAM_ROOT}/scripts/lib/common.sh"; load_env; printf "%s" "$SUB_URL_PRIMARY"')"
+assert_eq "https://airport.example/sub?token=abc&flag=clash&sub=3" "$loaded_sub" "含 & 参数的机场订阅 URL 可被 bash load_env 完整读取"
 
 echo ""
 echo "========================================"
