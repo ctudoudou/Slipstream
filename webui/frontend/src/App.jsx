@@ -55,6 +55,7 @@ export default function App() {
   const [activeKey, setActiveKey] = useState('overview');
   const [status, setStatus] = useState(null);
   const [config, setConfig] = useState(null);
+  const [subscriptions, setSubscriptions] = useState([]);
   const [savedCustomRules, setSavedCustomRules] = useState('');
   const [draftCustomRules, setDraftCustomRules] = useState('');
 
@@ -70,9 +71,10 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, cRes] = await Promise.all([
+      const [sRes, cRes, subRes] = await Promise.all([
         apiRequest('/api/status', { onUnauthorized: handleUnauthorized }),
         apiRequest('/api/config', { onUnauthorized: handleUnauthorized }),
+        apiRequest('/api/subscriptions', { onUnauthorized: handleUnauthorized }),
       ]);
       if (sRes.ok) setStatus(sRes.data);
       if (cRes.ok) {
@@ -81,6 +83,7 @@ export default function App() {
         setSavedCustomRules(rulesText);
         setDraftCustomRules(rulesText);
       }
+      if (subRes.ok) setSubscriptions(subRes.data.subscriptions || []);
     } catch (_) {
       // handled in apiRequest
     }
@@ -295,6 +298,7 @@ export default function App() {
               </div>
               <div style={{ display: activeKey === 'sub' ? 'block' : 'none' }}>
                 <SubscriptionPage
+                  subscriptions={subscriptions}
                   config={config}
                   onSaved={loadAll}
                   onLog={handleLog}

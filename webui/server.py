@@ -27,6 +27,7 @@ ROOT_DIR = os.environ.get(
 )
 ENV_FILE = os.path.join(ROOT_DIR, ".env")
 CUSTOM_RULES_FILE = os.path.join(ROOT_DIR, "config", "custom-rules.yaml")
+SUBSCRIPTIONS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "subscriptions.json")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
 DIST_DIR = os.path.join(WEBUI_DIR, "dist")
 FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
@@ -46,7 +47,51 @@ def get_db():
             with open(CUSTOM_RULES_FILE, "r", encoding="utf-8") as fh:
                 rules_text = fh.read()
         _DB_INSTANCE.bootstrap_if_empty(editable_defaults, rules_text)
+        sync_subscriptions_export(_DB_INSTANCE, sync_env=False)
     return _DB_INSTANCE
+
+
+def sync_subscriptions_export(db, sync_env=True):
+    """将 SQLite 中的多机场列表原子导出到 runtime/subscriptions.json，并同步主备占位到 .env。"""
+    subs = db.list_subscriptions()
+    os.makedirs(os.path.dirname(SUBSCRIPTIONS_JSON_FILE), exist_ok=True)
+    tmp_path = "{}.tmp.{}".format(SUBSCRIPTIONS_JSON_FILE, os.getpid())
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(subs, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, SUBSCRIPTIONS_JSON_FILE)
+
+    if sync_env:
+        enabled = [s for s in subs if s.get("enabled")]
+        primary_url = enabled[0]["url"] if len(enabled) >= 1 else ""
+        backup_url = enabled[1]["url"] if len(enabled) >= 2 else ""
+        db.set_settings({"SUB_URL_PRIMARY": primary_url, "SUB_URL_BACKUP": backup_url})
+        write_env_updates({"SUB_URL_PRIMARY": primary_url, "SUB_URL_BACKUP": backup_url})
+    return subs
+
+
+def validate_subscription_payload(body, partial=False):
+    errors = []
+    if not partial or "name" in body:
+        name = str(body.get("name", "")).strip()
+        if not name:
+            errors.append("机场名称不能为空")
+        elif len(name) > 40 or "\n" in name or "\r" in name:
+            errors.append("机场名称不能超过 40 个字符且不能含换行")
+    if not partial or "url" in body:
+        url = str(body.get("url", "")).strip()
+        if not re.match(r"^https?://\S+$", url):
+            errors.append("订阅链接必须为有效的 http(s):// 地址")
+    if "fetch_mode" in body:
+        fm = str(body.get("fetch_mode", "auto")).strip()
+        if fm not in ("auto", "direct", "proxy"):
+            errors.append("拉取模式必须为 auto / direct / proxy")
+    if "priority" in body:
+        try:
+            int(body.get("priority"))
+        except (TypeError, ValueError):
+            errors.append("优先级必须为整数")
+    return errors
 
 EDITABLE_ENV_KEYS = (
     "SUB_URL_PRIMARY",
@@ -968,7 +1013,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 if info and "now" in info:
                     groups[grp] = info["now"]
 
-            sub_primary = db_settings.get("SUB_URL_PRIMARY") or env_data.get("SUB_URL_PRIMARY", "")
+            subs = db.list_subscriptions()
+            enabled_subs = [s for s in subs if s.get("enabled")]
             self._send_json(
                 200,
                 {
@@ -979,7 +1025,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "webui_port": env_data.get("WEBUI_PORT", "8080"),
                     "api_port": api_port,
                     "admin_port": env_data.get("ADMIN_PORT", "8081"),
-                    "subscription_configured": bool(sub_primary),
+                    "subscription_configured": len(enabled_subs) > 0,
+                    "subscription_count": len(enabled_subs),
+                    "subscription_total": len(subs),
                     "containers": {
                         "slipstream-core": inspect_container("slipstream-core"),
                         "slipstream-ui": inspect_container("slipstream-ui"),
@@ -992,6 +1040,41 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "audit_logs": db.list_audit_logs(10),
                 },
             )
+            return
+
+        if path == "/api/subscriptions":
+            db = get_db()
+            self._send_json(200, {"subscriptions": db.list_subscriptions()})
+            return
+
+        m_sub_put = re.match(r"^/api/subscriptions/(\d+)$", path)
+        if m_sub_put:
+            sub_id = int(m_sub_put.group(1))
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            db = get_db()
+            if not db.get_subscription(sub_id):
+                self._send_json(404, {"error": "订阅不存在"})
+                return
+            errors = validate_subscription_payload(body, partial=True)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            fields = {}
+            for k in ("name", "url", "fetch_mode", "fetch_proxy"):
+                if k in body:
+                    fields[k] = str(body[k]).strip()
+            if "enabled" in body:
+                fields["enabled"] = bool(body["enabled"])
+            if "priority" in body:
+                fields["priority"] = int(body["priority"])
+            updated = db.update_subscription(sub_id, fields)
+            sync_subscriptions_export(db, sync_env=True)
+            db.record_audit_log("update_subscription", True, 0, "更新机场: {}".format(updated["name"]))
+            self._send_json(200, {"ok": True, "subscription": updated})
             return
 
         if path == "/api/config":
@@ -1011,6 +1094,36 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found"})
             return
         if not self._check_auth():
+            return
+
+        m_sub_put = re.match(r"^/api/subscriptions/(\d+)$", path)
+        if m_sub_put:
+            sub_id = int(m_sub_put.group(1))
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            db = get_db()
+            if not db.get_subscription(sub_id):
+                self._send_json(404, {"error": "订阅不存在"})
+                return
+            errors = validate_subscription_payload(body, partial=True)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            fields = {}
+            for k in ("name", "url", "fetch_mode", "fetch_proxy"):
+                if k in body:
+                    fields[k] = str(body[k]).strip()
+            if "enabled" in body:
+                fields["enabled"] = bool(body["enabled"])
+            if "priority" in body:
+                fields["priority"] = int(body["priority"])
+            updated = db.update_subscription(sub_id, fields)
+            sync_subscriptions_export(db, sync_env=True)
+            db.record_audit_log("update_subscription", True, 0, "更新机场: {}".format(updated["name"]))
+            self._send_json(200, {"ok": True, "subscription": updated})
             return
 
         if path == "/api/config":
@@ -1099,6 +1212,45 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
             return
 
+        if path == "/api/subscriptions":
+            errors = validate_subscription_payload(body, partial=False)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            db = get_db()
+            created = db.create_subscription(
+                name=str(body.get("name", "")).strip(),
+                url=str(body.get("url", "")).strip(),
+                enabled=bool(body.get("enabled", True)),
+                priority=int(body.get("priority", 100)),
+                fetch_mode=str(body.get("fetch_mode", "auto")).strip() or "auto",
+                fetch_proxy=str(body.get("fetch_proxy", "")).strip(),
+            )
+            sync_subscriptions_export(db, sync_env=True)
+            db.record_audit_log("create_subscription", True, 0, "新增机场: {}".format(created["name"]))
+            self._send_json(201, {"ok": True, "subscription": created})
+            return
+
+        m_sub_test = re.match(r"^/api/subscriptions/(\d+)/test$", path)
+        if m_sub_test:
+            sub_id = int(m_sub_test.group(1))
+            db = get_db()
+            sub = db.get_subscription(sub_id)
+            if not sub:
+                self._send_json(404, {"error": "订阅不存在"})
+                return
+            env_data = read_env_dict()
+            db_settings = db.get_settings()
+            fetch_mode = sub.get("fetch_mode") or db_settings.get("SUB_FETCH_MODE", "auto")
+            fetch_proxy = sub.get("fetch_proxy") or db_settings.get("SUB_FETCH_PROXY", "")
+            mixed_port = env_data.get("MIXED_PORT", "7890")
+            result = test_subscription_url(sub["url"], fetch_mode=fetch_mode, fetch_proxy=fetch_proxy, mixed_port=mixed_port)
+            db.record_subscription_test(sub["url"], result)
+            updated_sub = db.update_subscription_test_result(sub_id, result)
+            result["subscription"] = updated_sub
+            self._send_json(200 if result.get("ok") else 422, result)
+            return
+
         if path == "/api/actions/test-subscription":
             db = get_db()
             env_data = read_env_dict()
@@ -1178,6 +1330,30 @@ class AdminHandler(BaseHTTPRequestHandler):
                 200 if rc == 0 else 500,
                 {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
             )
+            return
+
+        self._send_json(404, {"error": "Unknown API endpoint"})
+
+    def do_DELETE(self):
+        path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/"):
+            self._send_json(404, {"error": "Not found"})
+            return
+        if not self._check_auth():
+            return
+
+        m_sub_del = re.match(r"^/api/subscriptions/(\d+)$", path)
+        if m_sub_del:
+            sub_id = int(m_sub_del.group(1))
+            db = get_db()
+            existing = db.get_subscription(sub_id)
+            if not existing:
+                self._send_json(404, {"error": "订阅不存在"})
+                return
+            db.delete_subscription(sub_id)
+            sync_subscriptions_export(db, sync_env=True)
+            db.record_audit_log("delete_subscription", True, 0, "删除机场: {}".format(existing["name"]))
+            self._send_json(200, {"ok": True})
             return
 
         self._send_json(404, {"error": "Unknown API endpoint"})

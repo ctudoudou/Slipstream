@@ -646,13 +646,39 @@ m3 = server.preview_rule_match("192.168.1.10", res_fix["fixed_raw"])
 assert m3["source"] == "custom" and m3["policy"] == "DIRECT"
 m4 = server.preview_rule_match("example.org", res_fix["fixed_raw"])
 assert m4["source"] == "builtin" and m4["policy"] == "Proxy"
+
+# 测试多机场 SQLite CRUD 与 subscriptions.json 导出
+s1 = db.create_subscription("主力机场", "https://a.example/sub?token=1&flag=clash", enabled=True, priority=10)
+s2 = db.create_subscription("日本专线", "https://b.example/sub?token=2&flag=clash", enabled=True, priority=20)
+s3 = db.create_subscription("停用机场", "https://c.example/sub?token=3", enabled=False, priority=30)
+exported = server.sync_subscriptions_export(db, sync_env=True)
+assert len(exported) == 3
+assert db.get_subscription(s1["id"])["name"] == "主力机场"
+db.update_subscription_test_result(s1["id"], {"ok": True, "elapsed_ms": 230, "node_count": 42})
+assert db.get_subscription(s1["id"])["last_node_count"] == 42
 PYEOF
-  pass "webui/server.py 订阅解析、规则体检修复与命中预览全部通过"
+  pass "webui/server.py SQLite 多机场、订阅解析、规则体检修复与命中预览全部通过"
 fi
 
-# 8.5 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）
+# 8.5 验证多机场 subscriptions.json 渲染到 config.yaml（仅渲染启用的 2 个机场，跳过停用机场）
+cp -f "${WS_UPD}/runtime/providers/primary.yaml" "${WS_SETUP}/runtime/providers/sub_1.yaml"
+cp -f "${WS_UPD}/runtime/providers/primary.yaml" "${WS_SETUP}/runtime/providers/sub_2.yaml"
+PATH="${WS_SETUP}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_SETUP" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_SETUP}/locks" \
+  bash "${WS_SETUP}/scripts/update.sh" --init --skip-fetch >/dev/null 2>&1
+
+multi_cfg="$(cat "${WS_SETUP}/runtime/config.yaml")"
+assert_contains "$multi_cfg" 'path: ./providers/sub_1.yaml' "多机场渲染注入 sub_1 provider"
+assert_contains "$multi_cfg" 'path: ./providers/sub_2.yaml' "多机场渲染注入 sub_2 provider"
+assert_not_contains "$multi_cfg" 'sub_3.yaml' "多机场渲染跳过已停用的机场"
+assert_contains "$multi_cfg" '"Auto-主力机场", "Auto-日本专线"' "多机场 Proxy 组按优先级包含全部启用机场"
+assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual/AI 组汇总全部启用机场"
+
+# 8.6 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）
 loaded_sub="$(SLIPSTREAM_ROOT="$WS_SETUP" bash -c 'source "${SLIPSTREAM_ROOT}/scripts/lib/common.sh"; load_env; printf "%s" "$SUB_URL_PRIMARY"')"
-assert_eq "https://airport.example/sub?token=abc&flag=clash&sub=3" "$loaded_sub" "含 & 参数的机场订阅 URL 可被 bash load_env 完整读取"
+assert_eq "https://a.example/sub?token=1&flag=clash" "$loaded_sub" "含 & 参数的机场订阅 URL 可被 bash load_env 完整读取"
 
 echo ""
 echo "========================================"

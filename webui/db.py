@@ -43,6 +43,23 @@ class SlipstreamDB:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    slug TEXT UNIQUE NOT NULL,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    fetch_mode TEXT NOT NULL DEFAULT 'auto',
+                    fetch_proxy TEXT NOT NULL DEFAULT '',
+                    last_test_ok INTEGER,
+                    last_test_ms INTEGER,
+                    last_node_count INTEGER,
+                    last_tested_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS subscription_tests (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     url TEXT NOT NULL,
@@ -94,6 +111,29 @@ class SlipstreamDB:
                     (custom_rules_text or "", now),
                 )
 
+            cur_s = conn.execute("SELECT COUNT(*) AS cnt FROM subscriptions")
+            if cur_s.fetchone()["cnt"] == 0 and env_defaults:
+                primary_url = (env_defaults.get("SUB_URL_PRIMARY") or "").strip()
+                backup_url = (env_defaults.get("SUB_URL_BACKUP") or "").strip()
+                f_mode = (env_defaults.get("SUB_FETCH_MODE") or "auto").strip() or "auto"
+                f_proxy = (env_defaults.get("SUB_FETCH_PROXY") or "").strip()
+                if primary_url:
+                    conn.execute(
+                        """
+                        INSERT INTO subscriptions (slug, name, url, enabled, priority, fetch_mode, fetch_proxy, created_at, updated_at)
+                        VALUES (?, ?, ?, 1, 10, ?, ?, ?, ?)
+                        """,
+                        ("sub_1", "主订阅", primary_url, f_mode, f_proxy, now, now),
+                    )
+                if backup_url:
+                    conn.execute(
+                        """
+                        INSERT INTO subscriptions (slug, name, url, enabled, priority, fetch_mode, fetch_proxy, created_at, updated_at)
+                        VALUES (?, ?, ?, 1, 20, ?, ?, ?, ?)
+                        """,
+                        ("sub_2", "备用订阅", backup_url, f_mode, f_proxy, now, now),
+                    )
+
     def get_settings(self):
         with self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
@@ -121,6 +161,92 @@ class SlipstreamDB:
                 "INSERT OR REPLACE INTO custom_rules (id, content, updated_at) VALUES (1, ?, ?)",
                 (content or "", now),
             )
+
+    def list_subscriptions(self):
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM subscriptions ORDER BY priority ASC, id ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["enabled"] = bool(item["enabled"])
+                if item["last_test_ok"] is not None:
+                    item["last_test_ok"] = bool(item["last_test_ok"])
+                out.append(item)
+            return out
+
+    def get_subscription(self, sub_id):
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (sub_id,)).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["enabled"] = bool(item["enabled"])
+            if item["last_test_ok"] is not None:
+                item["last_test_ok"] = bool(item["last_test_ok"])
+            return item
+
+    def create_subscription(self, name, url, enabled=True, priority=100, fetch_mode="auto", fetch_proxy=""):
+        now = self._now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO subscriptions (slug, name, url, enabled, priority, fetch_mode, fetch_proxy, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("tmp_{}_{}".format(int(time.time()), os.getpid()), name, url, 1 if enabled else 0, int(priority), fetch_mode, fetch_proxy, now, now),
+            )
+            new_id = cur.lastrowid
+            slug = "sub_{}".format(new_id)
+            conn.execute("UPDATE subscriptions SET slug = ? WHERE id = ?", (slug, new_id))
+        return self.get_subscription(new_id)
+
+    def update_subscription(self, sub_id, fields):
+        allowed = ("name", "url", "enabled", "priority", "fetch_mode", "fetch_proxy")
+        sets = []
+        params = []
+        for k in allowed:
+            if k in fields:
+                val = fields[k]
+                if k == "enabled":
+                    val = 1 if val else 0
+                elif k == "priority":
+                    val = int(val)
+                sets.append("{} = ?".format(k))
+                params.append(val)
+        if not sets:
+            return self.get_subscription(sub_id)
+        sets.append("updated_at = ?")
+        params.append(self._now())
+        params.append(sub_id)
+        with self._connect() as conn:
+            conn.execute("UPDATE subscriptions SET {} WHERE id = ?".format(", ".join(sets)), params)
+        return self.get_subscription(sub_id)
+
+    def delete_subscription(self, sub_id):
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM subscriptions WHERE id = ?", (sub_id,))
+            return cur.rowcount > 0
+
+    def update_subscription_test_result(self, sub_id, result):
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE subscriptions
+                SET last_test_ok = ?, last_test_ms = ?, last_node_count = ?, last_tested_at = ?
+                WHERE id = ?
+                """,
+                (
+                    1 if result.get("ok") else 0,
+                    int(result.get("elapsed_ms", 0) or 0),
+                    int(result.get("node_count", 0) or 0),
+                    now,
+                    sub_id,
+                ),
+            )
+        return self.get_subscription(sub_id)
 
     def record_subscription_test(self, url, result):
         now = self._now()

@@ -45,6 +45,50 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+USE_SUBSCRIPTIONS_JSON=0
+ACTIVE_SUB_SLUGS=()
+ACTIVE_SUB_NAMES=()
+ACTIVE_SUB_URLS=()
+ACTIVE_SUB_MODES=()
+ACTIVE_SUB_PROXIES=()
+
+load_active_subscriptions() {
+  local subs_file="${SLIPSTREAM_ROOT}/runtime/subscriptions.json"
+  if [[ ! -f "$subs_file" ]]; then
+    USE_SUBSCRIPTIONS_JSON=0
+    return 0
+  fi
+
+  USE_SUBSCRIPTIONS_JSON=1
+  ACTIVE_SUB_SLUGS=()
+  ACTIVE_SUB_NAMES=()
+  ACTIVE_SUB_URLS=()
+  ACTIVE_SUB_MODES=()
+  ACTIVE_SUB_PROXIES=()
+
+  local line slug name url mode proxy
+  while IFS=$'\t' read -r slug name url mode proxy; do
+    [[ -n "$slug" && -n "$url" ]] || continue
+    ACTIVE_SUB_SLUGS+=("$slug")
+    ACTIVE_SUB_NAMES+=("$name")
+    ACTIVE_SUB_URLS+=("$url")
+    ACTIVE_SUB_MODES+=("${mode:-auto}")
+    ACTIVE_SUB_PROXIES+=("$proxy")
+  done < <(jq -r '.[] | select(.enabled == true) | [.slug, .name, .url, (.fetch_mode // "auto"), (.fetch_proxy // "")] | @tsv' "$subs_file" 2>/dev/null || true)
+}
+
+sanitize_group_name() {
+  local raw="$1"
+  local fallback="$2"
+  local cleaned
+  cleaned="$(printf '%s' "$raw" | tr -d '"'\''\\[],:\r\n')"
+  if [[ -z "$cleaned" ]]; then
+    printf 'Auto-%s' "$fallback"
+  else
+    printf 'Auto-%s' "$cleaned"
+  fi
+}
+
 render_config() {
   local template_file="${SLIPSTREAM_ROOT}/config/config.template.yaml"
   local custom_rules_file="${SLIPSTREAM_ROOT}/config/custom-rules.yaml"
@@ -55,8 +99,17 @@ render_config() {
     return 1
   fi
 
-  if [[ -z "${SUB_URL_PRIMARY}" ]]; then
-    log_warn "尚未配置 SUB_URL_PRIMARY，将以待配置直连模式渲染 config.yaml（启动后可在 Web 管理控制台填写机场订阅）。"
+  local has_subs=0
+  if [[ "$USE_SUBSCRIPTIONS_JSON" -eq 1 ]]; then
+    if [[ "${#ACTIVE_SUB_SLUGS[@]}" -gt 0 ]]; then
+      has_subs=1
+    fi
+  elif [[ -n "${SUB_URL_PRIMARY}" ]]; then
+    has_subs=1
+  fi
+
+  if [[ "$has_subs" -eq 0 ]]; then
+    log_warn "尚未配置启用的机场订阅，将以待配置直连模式渲染 config.yaml（启动后可在 Web 管理控制台添加机场）。"
     local tmp_standby="${output_file}.render"
     local envsubst_out="${output_file}.envsubst"
     local whitelist='${MIXED_PORT} ${IPV6_ENABLE} ${API_PORT} ${API_SECRET} ${RULESET_BASE}'
@@ -119,6 +172,145 @@ EOF
 
     rm -f "$envsubst_out"
     mv -f "$tmp_standby" "$output_file"
+    return 0
+  fi
+
+  if [[ "$USE_SUBSCRIPTIONS_JSON" -eq 1 ]]; then
+    local envsubst_out="${output_file}.envsubst"
+    local whitelist='${MIXED_PORT} ${IPV6_ENABLE} ${API_PORT} ${API_SECRET} ${RULESET_BASE}'
+    envsubst "$whitelist" < "$template_file" > "$envsubst_out"
+
+    local tmp_multi="${output_file}.render"
+    : > "$tmp_multi"
+
+    local -a group_names=()
+    local uses_csv="" proxies_csv=""
+    local i gname
+    for ((i = 0; i < ${#ACTIVE_SUB_SLUGS[@]}; i++)); do
+      gname="$(sanitize_group_name "${ACTIVE_SUB_NAMES[$i]}" "${ACTIVE_SUB_SLUGS[$i]}")"
+      # 防止同名机场冲突
+      local dup=0 existing
+      for existing in "${group_names[@]+"${group_names[@]}"}"; do
+        if [[ "$existing" == "$gname" ]]; then
+          dup=1
+          break
+        fi
+      done
+      if [[ "$dup" -eq 1 ]]; then
+        gname="${gname}-${ACTIVE_SUB_SLUGS[$i]}"
+      fi
+      group_names+=("$gname")
+      if [[ -n "$uses_csv" ]]; then
+        uses_csv="${uses_csv}, ${ACTIVE_SUB_SLUGS[$i]}"
+        proxies_csv="${proxies_csv}, \"${gname}\""
+      else
+        uses_csv="${ACTIVE_SUB_SLUGS[$i]}"
+        proxies_csv="\"${gname}\""
+      fi
+    done
+
+    local in_skip_section=0
+    local line trimmed
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        "proxy-providers:")
+          in_skip_section=1
+          printf 'proxy-providers:\n' >> "$tmp_multi"
+          for ((i = 0; i < ${#ACTIVE_SUB_SLUGS[@]}; i++)); do
+            if [[ "$i" -eq 0 ]]; then
+              cat >> "$tmp_multi" <<EOF
+  ${ACTIVE_SUB_SLUGS[$i]}:
+    type: http
+    url: "${ACTIVE_SUB_URLS[$i]}"
+    path: ./providers/${ACTIVE_SUB_SLUGS[$i]}.yaml
+    interval: 21600
+    health-check: &hc
+      enable: true
+      url: http://cp.cloudflare.com/generate_204
+      interval: 300
+EOF
+            else
+              cat >> "$tmp_multi" <<EOF
+  ${ACTIVE_SUB_SLUGS[$i]}:
+    type: http
+    url: "${ACTIVE_SUB_URLS[$i]}"
+    path: ./providers/${ACTIVE_SUB_SLUGS[$i]}.yaml
+    interval: 21600
+    health-check: *hc
+EOF
+            fi
+          done
+          continue
+          ;;
+        "proxy-groups:")
+          in_skip_section=1
+          cat >> "$tmp_multi" <<EOF
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [${proxies_csv}, Manual, DIRECT]
+EOF
+          for ((i = 0; i < ${#ACTIVE_SUB_SLUGS[@]}; i++)); do
+            cat >> "$tmp_multi" <<EOF
+  - name: "${group_names[$i]}"
+    type: fallback
+    use: [${ACTIVE_SUB_SLUGS[$i]}]
+    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    url: http://cp.cloudflare.com/generate_204
+    interval: 300
+    lazy: false
+EOF
+          done
+          cat >> "$tmp_multi" <<EOF
+  - name: Manual
+    type: select
+    use: [${uses_csv}]
+  - name: AI
+    type: url-test
+    use: [${uses_csv}]
+    filter: "(?i)(美|US|United States|日本|JP|Japan|新加坡|SG|Singapore)"
+    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    url: http://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 50
+  - name: Direct
+    type: select
+    proxies: [DIRECT]
+EOF
+          continue
+          ;;
+        "rule-providers:")
+          in_skip_section=0
+          printf '%s\n' "$line" >> "$tmp_multi"
+          continue
+          ;;
+      esac
+      if [[ "$in_skip_section" -eq 1 ]]; then
+        continue
+      fi
+      case "$line" in
+        *"# __CUSTOM_RULES_ANCHOR__"*)
+          if [[ -f "$custom_rules_file" ]]; then
+            local rule_line
+            while IFS= read -r rule_line || [[ -n "$rule_line" ]]; do
+              rule_line="${rule_line%$'\r'}"
+              trimmed="${rule_line#"${rule_line%%[![:space:]]*}"}"
+              if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+                continue
+              fi
+              printf '  %s\n' "$trimmed" >> "$tmp_multi"
+            done < "$custom_rules_file"
+          fi
+          ;;
+        *)
+          printf '%s\n' "$line" >> "$tmp_multi"
+          ;;
+      esac
+    done < "$envsubst_out"
+
+    rm -f "$envsubst_out"
+    mv -f "$tmp_multi" "$output_file"
     return 0
   fi
 
@@ -242,35 +434,53 @@ fetch_asset() {
   local dest="$2"
   local kind="$3"
   local name="$4"
+  local mode_override="${5:-${SUB_FETCH_MODE}}"
+  local proxy_override="${6:-${SUB_FETCH_PROXY}}"
   local tmp_dl="${dest}.dl"
 
   local proxy_candidate=""
-  if [[ -n "${SUB_FETCH_PROXY}" ]]; then
-    proxy_candidate="${SUB_FETCH_PROXY}"
+  if [[ -n "$proxy_override" ]]; then
+    proxy_candidate="$proxy_override"
   elif [[ "$INIT_MODE" -eq 0 ]]; then
     proxy_candidate="http://127.0.0.1:${MIXED_PORT}"
   fi
 
   local downloaded=0
-  case "${SUB_FETCH_MODE}" in
-    direct)
-      if fetch_with_curl "$url" "$tmp_dl" "" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
-        downloaded=1
-      fi
-      ;;
-    proxy)
-      if [[ -n "$proxy_candidate" ]] && fetch_with_curl "$url" "$tmp_dl" "$proxy_candidate" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
-        downloaded=1
-      fi
-      ;;
-    auto)
-      if fetch_with_curl "$url" "$tmp_dl" "" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
-        downloaded=1
-      elif [[ -n "$proxy_candidate" ]] && fetch_with_curl "$url" "$tmp_dl" "$proxy_candidate" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
-        downloaded=1
-      fi
-      ;;
-  esac
+  local -a candidate_urls=("$url")
+  if [[ "$url" == https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/* ]]; then
+    local rel_path="${url#https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/}"
+    candidate_urls+=(
+      "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/${rel_path}"
+      "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/${rel_path}"
+    )
+  fi
+
+  local try_url
+  for try_url in "${candidate_urls[@]}"; do
+    case "${mode_override}" in
+      direct)
+        if fetch_with_curl "$try_url" "$tmp_dl" "" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
+          downloaded=1
+          break
+        fi
+        ;;
+      proxy)
+        if [[ -n "$proxy_candidate" ]] && fetch_with_curl "$try_url" "$tmp_dl" "$proxy_candidate" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
+          downloaded=1
+          break
+        fi
+        ;;
+      auto)
+        if fetch_with_curl "$try_url" "$tmp_dl" "" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
+          downloaded=1
+          break
+        elif [[ -n "$proxy_candidate" ]] && fetch_with_curl "$try_url" "$tmp_dl" "$proxy_candidate" 2>/dev/null && validate_downloaded_asset "$tmp_dl" "$kind"; then
+          downloaded=1
+          break
+        fi
+        ;;
+    esac
+  done
 
   if [[ "$downloaded" -eq 1 ]]; then
     mv -f "$tmp_dl" "$dest"
@@ -291,11 +501,24 @@ fetch_asset() {
 fetch_all_assets() {
   local staging_dir="$1"
 
-  if [[ -n "${SUB_URL_PRIMARY}" ]]; then
-    fetch_asset "${SUB_URL_PRIMARY}" "${staging_dir}/providers/primary.yaml" "yaml" "主订阅 (primary.yaml)"
-  fi
-  if [[ -n "${SUB_URL_BACKUP}" ]]; then
-    fetch_asset "${SUB_URL_BACKUP}" "${staging_dir}/providers/backup.yaml" "yaml" "备用订阅 (backup.yaml)"
+  if [[ "$USE_SUBSCRIPTIONS_JSON" -eq 1 ]]; then
+    local i
+    for ((i = 0; i < ${#ACTIVE_SUB_SLUGS[@]}; i++)); do
+      fetch_asset \
+        "${ACTIVE_SUB_URLS[$i]}" \
+        "${staging_dir}/providers/${ACTIVE_SUB_SLUGS[$i]}.yaml" \
+        "yaml" \
+        "机场订阅 ${ACTIVE_SUB_NAMES[$i]} (${ACTIVE_SUB_SLUGS[$i]}.yaml)" \
+        "${ACTIVE_SUB_MODES[$i]}" \
+        "${ACTIVE_SUB_PROXIES[$i]}"
+    done
+  else
+    if [[ -n "${SUB_URL_PRIMARY}" ]]; then
+      fetch_asset "${SUB_URL_PRIMARY}" "${staging_dir}/providers/primary.yaml" "yaml" "主订阅 (primary.yaml)"
+    fi
+    if [[ -n "${SUB_URL_BACKUP}" ]]; then
+      fetch_asset "${SUB_URL_BACKUP}" "${staging_dir}/providers/backup.yaml" "yaml" "备用订阅 (backup.yaml)"
+    fi
   fi
 
   fetch_asset "${RULESET_BASE}/geosite/private.mrs" "${staging_dir}/ruleset/private.mrs" "mrs" "规则集 private.mrs"
@@ -316,11 +539,18 @@ verify_staging_assets() {
     "${staging_dir}/ruleset/private-ip.mrs"
     "${staging_dir}/ruleset/cn-ip.mrs"
   )
-  if [[ -n "${SUB_URL_PRIMARY}" ]]; then
-    required_files+=("${staging_dir}/providers/primary.yaml")
-  fi
-  if [[ -n "${SUB_URL_BACKUP}" ]]; then
-    required_files+=("${staging_dir}/providers/backup.yaml")
+  if [[ "$USE_SUBSCRIPTIONS_JSON" -eq 1 ]]; then
+    local slug
+    for slug in "${ACTIVE_SUB_SLUGS[@]+"${ACTIVE_SUB_SLUGS[@]}"}"; do
+      required_files+=("${staging_dir}/providers/${slug}.yaml")
+    done
+  else
+    if [[ -n "${SUB_URL_PRIMARY}" ]]; then
+      required_files+=("${staging_dir}/providers/primary.yaml")
+    fi
+    if [[ -n "${SUB_URL_BACKUP}" ]]; then
+      required_files+=("${staging_dir}/providers/backup.yaml")
+    fi
   fi
 
   local f
@@ -381,11 +611,18 @@ reload_core_config() {
 refresh_providers_only() {
   local failed=0
   local -a providers=()
-  if [[ -n "${SUB_URL_PRIMARY}" ]]; then
-    providers+=("primary")
-  fi
-  if [[ -n "${SUB_URL_BACKUP}" ]]; then
-    providers+=("backup")
+  if [[ "$USE_SUBSCRIPTIONS_JSON" -eq 1 ]]; then
+    local slug
+    for slug in "${ACTIVE_SUB_SLUGS[@]+"${ACTIVE_SUB_SLUGS[@]}"}"; do
+      providers+=("$slug")
+    done
+  else
+    if [[ -n "${SUB_URL_PRIMARY}" ]]; then
+      providers+=("primary")
+    fi
+    if [[ -n "${SUB_URL_BACKUP}" ]]; then
+      providers+=("backup")
+    fi
   fi
 
   local p code
@@ -464,10 +701,18 @@ main() {
   trap _cleanup_staging EXIT
 
   mkdir -p "${staging_dir}/providers" "${staging_dir}/ruleset"
+  # 若存在离线预置资产，优先作为底层兜底缓存，再叠加 runtime 现有缓存
+  if [[ -d "${SLIPSTREAM_ROOT}/offline/providers" ]]; then
+    cp -f "${SLIPSTREAM_ROOT}/offline/providers/"*.yaml "${staging_dir}/providers/" 2>/dev/null || true
+  fi
+  if [[ -d "${SLIPSTREAM_ROOT}/offline/ruleset" ]]; then
+    cp -f "${SLIPSTREAM_ROOT}/offline/ruleset/"*.mrs "${staging_dir}/ruleset/" 2>/dev/null || true
+  fi
   cp -f "${runtime_dir}/providers/"* "${staging_dir}/providers/" 2>/dev/null || true
   cp -f "${runtime_dir}/ruleset/"* "${staging_dir}/ruleset/" 2>/dev/null || true
 
   log_info "正在渲染 mihomo 配置模板..."
+  load_active_subscriptions
   render_config "${staging_dir}/config.yaml"
 
   if [[ "$SKIP_FETCH" -eq 0 ]]; then
