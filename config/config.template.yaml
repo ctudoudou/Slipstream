@@ -89,7 +89,7 @@ proxy-groups:
   - name: Auto-Primary
     type: fallback
     use: [primary]
-    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
     url: http://cp.cloudflare.com/generate_204
     interval: 300
     lazy: false
@@ -101,7 +101,7 @@ proxy-groups:
     type: url-test
     use: ${PROVIDER_USES}
     filter: "(?i)(美|US|United States|日本|JP|Japan|新加坡|SG|Singapore)"
-    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
     url: http://cp.cloudflare.com/generate_204
     interval: 300
     tolerance: 50

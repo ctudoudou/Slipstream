@@ -654,7 +654,7 @@ EOF
   - name: "${group_names[$i]}"
     type: fallback
     use: [${ACTIVE_SUB_SLUGS[$i]}]
-    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
     url: http://cp.cloudflare.com/generate_204
     interval: 300
     lazy: false
@@ -681,7 +681,7 @@ EOF
   - name: "${ROUTING_REGION_NAMES[$r_idx]}"
     type: ${r_strat}
     use: [${reg_uses}]
-    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
 EOF
               if [[ -n "${ROUTING_REGION_FILTERS[$r_idx]}" ]]; then
                 local escaped_filter="${ROUTING_REGION_FILTERS[$r_idx]//\'/\'\'}"
@@ -766,7 +766,7 @@ EOF
     type: url-test
     use: [${uses_csv}]
     filter: "(?i)(美|US|United States|日本|JP|Japan|新加坡|SG|Singapore)"
-    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
     url: http://cp.cloudflare.com/generate_204
     interval: 300
     tolerance: 50
@@ -965,7 +965,7 @@ EOF
   - name: Auto-Backup
     type: fallback
     use: [backup]
-    exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
+    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
     url: http://cp.cloudflare.com/generate_204
     interval: 300
     lazy: false

@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Col,
+  Dropdown,
   Input,
   Popconfirm,
   Row,
@@ -20,6 +21,7 @@ import {
 import {
   ClearOutlined,
   DisconnectOutlined,
+  DownOutlined,
   ReloadOutlined,
   SearchOutlined,
   SwapOutlined,
@@ -33,7 +35,14 @@ const POLICY_COLORS = {
   Proxy: 'blue',
   AI: 'purple',
   REJECT: 'red',
+  'REJECT-DROP': 'red',
 };
+
+function shortTime(ts) {
+  if (!ts) return '-';
+  const parts = String(ts).split(' ');
+  return parts.length > 1 ? parts[1] : ts;
+}
 
 export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) {
   const [records, setRecords] = useState([]);
@@ -118,130 +127,173 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
 
   const columns = [
     {
-      title: '状态 / 时间',
+      title: '状态',
       key: 'status',
-      width: 155,
-      render: (_, rec) => (
-        <Space direction="vertical" size={0}>
-          <Badge status={rec.active ? 'processing' : 'default'} text={rec.active ? '活跃中' : '已结束'} />
-          <Text type="secondary" style={{ fontSize: 11 }}>{rec.last_seen_at || rec.started_at}</Text>
-        </Space>
-      ),
-    },
-    {
-      title: '来源设备（谁）',
-      dataIndex: 'source_ip',
-      key: 'source_ip',
-      width: 140,
-      render: (ip, rec) => (
-        <Tooltip title="点击按此设备 IP 筛选">
-          <Tag
-            color="cyan"
-            style={{ cursor: 'pointer' }}
-            onClick={() => setSourceIp(ip === sourceIp ? '' : ip)}
-          >
-            {ip || '-'}
-          </Tag>
-          {rec.inbound_type && (
-            <div>
-              <Text type="secondary" style={{ fontSize: 11 }}>
-                {rec.inbound_type} / {rec.network}
-              </Text>
-            </div>
-          )}
-        </Tooltip>
-      ),
-    },
-    {
-      title: '访问目标（访问了什么）',
-      key: 'target',
-      ellipsis: true,
+      width: 96,
       render: (_, rec) => {
-        const primary = rec.host || rec.destination_ip || '-';
-        const port = rec.destination_port ? `:${rec.destination_port}` : '';
+        const fullTs = rec.last_seen_at || rec.started_at || '';
         return (
-          <Space direction="vertical" size={0} style={{ maxWidth: 260 }}>
-            <Tooltip title={`${primary}${port}`}>
-              <Text strong ellipsis style={{ maxWidth: 250 }}>{primary}{port}</Text>
-            </Tooltip>
-            {rec.host && rec.destination_ip && (
-              <Text type="secondary" style={{ fontSize: 11 }}>{rec.destination_ip}</Text>
-            )}
-          </Space>
+          <Tooltip title={fullTs}>
+            <div style={{ lineHeight: 1.35 }}>
+              <Badge
+                status={rec.active ? 'processing' : 'default'}
+                text={<Text style={{ fontSize: 12 }}>{rec.active ? '活跃' : '结束'}</Text>}
+              />
+              <div>
+                <Text type="secondary" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                  {shortTime(fullTs)}
+                </Text>
+              </div>
+            </div>
+          </Tooltip>
         );
       },
     },
     {
-      title: '命中规则（用的什么规则）',
-      key: 'rule',
-      width: 190,
-      render: (_, rec) => (
-        <Space direction="vertical" size={2}>
-          <Tag color="geekblue">{rec.rule || 'Match'}</Tag>
-          {rec.rule_payload && (
-            <Text code style={{ fontSize: 11 }}>{rec.rule_payload}</Text>
+      title: '来源设备',
+      dataIndex: 'source_ip',
+      key: 'source_ip',
+      width: 128,
+      render: (ip, rec) => (
+        <div style={{ lineHeight: 1.35 }}>
+          <Tooltip title="点击按此设备 IP 筛选">
+            <Tag
+              color={ip === sourceIp ? 'blue' : 'cyan'}
+              style={{ cursor: 'pointer', marginRight: 0, fontVariantNumeric: 'tabular-nums' }}
+              onClick={() => setSourceIp(ip === sourceIp ? '' : ip)}
+            >
+              {ip || '-'}
+            </Tag>
+          </Tooltip>
+          {rec.inbound_type && (
+            <div style={{ marginTop: 2 }}>
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                {rec.inbound_type} · {rec.network}
+              </Text>
+            </div>
           )}
-        </Space>
+        </div>
       ),
     },
     {
-      title: '出站链路（策略 → 节点）',
+      title: '访问目标',
+      key: 'target',
+      width: 280,
+      render: (_, rec) => {
+        const primary = rec.host || rec.destination_ip || '-';
+        const port = rec.destination_port ? `:${rec.destination_port}` : '';
+        const fullTarget = `${primary}${port}`;
+        return (
+          <div style={{ lineHeight: 1.35, minWidth: 200 }}>
+            <Text strong ellipsis={{ tooltip: fullTarget }} copyable={{ text: primary }} style={{ maxWidth: 260, display: 'inline-block', verticalAlign: 'bottom' }}>
+              {fullTarget}
+            </Text>
+            {rec.host && rec.destination_ip && (
+              <div>
+                <Text type="secondary" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                  {rec.destination_ip}
+                </Text>
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: '命中规则',
+      key: 'rule',
+      width: 150,
+      render: (_, rec) => (
+        <div style={{ lineHeight: 1.4 }}>
+          <Tag color="geekblue" style={{ marginRight: 0 }}>{rec.rule || 'Match'}</Tag>
+          {rec.rule_payload && (
+            <div style={{ marginTop: 3 }}>
+              <Text code ellipsis={{ tooltip: rec.rule_payload }} style={{ fontSize: 11, maxWidth: 136 }}>
+                {rec.rule_payload}
+              </Text>
+            </div>
+          )}
+        </div>
+      ),
+    },
+    {
+      title: '出站链路',
       key: 'chains',
-      width: 210,
+      width: 230,
       render: (_, rec) => {
         const reversed = [...(rec.chains || [])].reverse();
         if (!reversed.length) return <Tag>{rec.policy || '-'}</Tag>;
         const topPolicy = reversed[0];
+        const rest = reversed.slice(1);
         return (
-          <Space wrap size={[4, 4]}>
-            <Tag color={POLICY_COLORS[topPolicy] || 'blue'}>{topPolicy}</Tag>
-            {reversed.slice(1).map((node, idx) => (
-              <Tag key={idx} style={{ margin: 0 }}>{node}</Tag>
-            ))}
-          </Space>
+          <div style={{ lineHeight: 1.4 }}>
+            <Space size={4} wrap>
+              <Tag color={POLICY_COLORS[topPolicy] || 'blue'} style={{ marginRight: 0 }}>
+                {topPolicy}
+              </Tag>
+              {rest.map((node, idx) => (
+                <React.Fragment key={idx}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>→</Text>
+                  <Tooltip title={node}>
+                    <Tag style={{ marginRight: 0, maxWidth: 145, overflow: 'hidden', textOverflow: 'ellipsis', verticalAlign: 'middle' }}>
+                      {node}
+                    </Tag>
+                  </Tooltip>
+                </React.Fragment>
+              ))}
+            </Space>
+          </div>
         );
       },
     },
     {
       title: '流量',
       key: 'traffic',
-      width: 115,
+      width: 96,
+      align: 'right',
       render: (_, rec) => (
-        <Space direction="vertical" size={0}>
-          <Text style={{ fontSize: 12 }}>↓ {formatBytes(rec.download)}</Text>
+        <div style={{ lineHeight: 1.35, fontVariantNumeric: 'tabular-nums' }}>
+          <div style={{ fontSize: 12 }}>↓ {formatBytes(rec.download)}</div>
           <Text type="secondary" style={{ fontSize: 11 }}>↑ {formatBytes(rec.upload)}</Text>
-        </Space>
+        </div>
       ),
     },
     {
-      title: '快速排查修正',
+      title: '操作',
       key: 'action',
-      width: 150,
+      width: 112,
+      fixed: 'right',
       render: (_, rec) => {
         const targetHost = rec.host;
+        const menuItems = targetHost
+          ? [
+              { key: 'DIRECT', label: '改为直连 (DIRECT)' },
+              { key: 'Proxy', label: '改为代理 (Proxy)' },
+              { key: 'AI', label: '分流至 AI 组' },
+              { key: 'REJECT', label: '拦截屏蔽 (REJECT)', danger: true },
+            ]
+          : [];
         return (
-          <Space size={4} wrap>
+          <Space size={4}>
             {targetHost && onQuickAddRule && (
-              <>
-                <Button
-                  size="small"
-                  onClick={() => onQuickAddRule(`- DOMAIN-SUFFIX,${targetHost},DIRECT`)}
-                >
-                  改直连
+              <Dropdown
+                trigger={['click']}
+                menu={{
+                  items: menuItems,
+                  onClick: ({ key }) => onQuickAddRule(`- DOMAIN-SUFFIX,${targetHost},${key}`),
+                }}
+              >
+                <Button size="small">
+                  改分流 <DownOutlined style={{ fontSize: 10 }} />
                 </Button>
-                <Button
-                  size="small"
-                  onClick={() => onQuickAddRule(`- DOMAIN-SUFFIX,${targetHost},Proxy`)}
-                >
-                  改代理
-                </Button>
-              </>
+              </Dropdown>
             )}
             {rec.active && (
               <Tooltip title="断开此活跃连接">
                 <Button
                   size="small"
                   danger
+                  type="text"
                   icon={<DisconnectOutlined />}
                   onClick={() => handleDisconnect(rec.conn_id)}
                 />
@@ -258,17 +310,17 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
       <Row gutter={[16, 16]}>
         <Col xs={12} sm={6}>
           <Card size="small">
-            <Statistic title="当前活跃连接" value={stats.active_count || 0} valueStyle={{ color: '#52c41a', fontSize: 20 }} />
+            <Statistic title="当前活跃连接" value={stats.active_count || 0} valueStyle={{ color: '#52c41a', fontSize: 22 }} />
           </Card>
         </Col>
         <Col xs={12} sm={6}>
           <Card size="small">
-            <Statistic title="近期保留记录" value={stats.total || 0} suffix="/ 500" valueStyle={{ fontSize: 20 }} />
+            <Statistic title="近期保留记录" value={stats.total || 0} suffix="/ 500" valueStyle={{ fontSize: 22 }} />
           </Card>
         </Col>
         <Col xs={12} sm={6}>
           <Card size="small">
-            <Statistic title="活跃来源设备" value={stats.source_count || 0} suffix="台" valueStyle={{ fontSize: 20 }} />
+            <Statistic title="活跃来源设备" value={stats.source_count || 0} suffix="台" valueStyle={{ fontSize: 22 }} />
           </Card>
         </Col>
         <Col xs={12} sm={6}>
@@ -276,7 +328,7 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
             <Statistic
               title="记录累计下行"
               value={formatBytes(stats.total_download || 0)}
-              valueStyle={{ fontSize: 20 }}
+              valueStyle={{ fontSize: 22 }}
             />
           </Card>
         </Col>
@@ -286,12 +338,15 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
         title={
           <Space>
             <SwapOutlined />
-            <span>最近代理记录（自动采集并留存最近 500 条）</span>
+            <span>最近代理记录</span>
+            <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+              自动采集并留存最近 500 条
+            </Text>
           </Space>
         }
         extra={
           <Space wrap>
-            <Space size={4}>
+            <Space size={6}>
               <Text type="secondary" style={{ fontSize: 12 }}>3秒自动刷新</Text>
               <Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} />
             </Space>
@@ -300,7 +355,7 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
             </Button>
             <Popconfirm title="确认清空历史代理记录？" onConfirm={handleClear}>
               <Button size="small" icon={<ClearOutlined />}>
-                清空记录
+                清空
               </Button>
             </Popconfirm>
           </Space>
@@ -317,7 +372,7 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
             allowClear
           />
           <Select
-            style={{ width: 180 }}
+            style={{ width: 168 }}
             placeholder="筛选来源设备 IP"
             value={sourceIp || undefined}
             onChange={(v) => setSourceIp(v || '')}
@@ -337,7 +392,7 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
               { value: 'REJECT', label: 'REJECT（屏蔽）' },
             ]}
           />
-          <Space size={4}>
+          <Space size={6}>
             <Text type="secondary" style={{ fontSize: 12 }}>仅看活跃</Text>
             <Switch size="small" checked={activeOnly} onChange={setActiveOnly} />
           </Space>
@@ -349,7 +404,7 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
           loading={loading}
           columns={columns}
           dataSource={records}
-          scroll={{ x: 960 }}
+          scroll={{ x: 1080 }}
           pagination={{ pageSize: 20, showSizeChanger: true, showTotal: (t) => `共 ${t} 条记录` }}
           locale={{ emptyText: '暂无代理记录（确认 slipstream-core 已运行且局域网有设备经过本机代理）' }}
         />

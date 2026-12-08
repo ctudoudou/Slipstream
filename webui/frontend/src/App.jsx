@@ -274,7 +274,7 @@ export default function App() {
               </Space>
             </Header>
 
-            <Content style={{ padding: 20, maxWidth: 1120, width: '100%', margin: '0 auto' }}>
+            <Content style={{ padding: 20, maxWidth: 1440, width: '100%', margin: '0 auto' }}>
               {status && !status.subscription_configured && (
                 <Alert
                   type="warning"
