@@ -680,6 +680,25 @@ assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual/AI 组汇�
 loaded_sub="$(SLIPSTREAM_ROOT="$WS_SETUP" bash -c 'source "${SLIPSTREAM_ROOT}/scripts/lib/common.sh"; load_env; printf "%s" "$SUB_URL_PRIMARY"')"
 assert_eq "https://a.example/sub?token=1&flag=clash" "$loaded_sub" "含 & 参数的机场订阅 URL 可被 bash load_env 完整读取"
 
+# 8.7 self-update.sh 离线 zip 自更新测试（验证版本升级且严格保留 .env / SQLite / custom-rules.yaml）
+printf 'MY_CUSTOM_RULE_MARKER\n' >> "${WS_SETUP}/config/custom-rules.yaml"
+printf '9.9.9\n' > "${WS_PACK}/VERSION"
+UPD_ZIP="${TMP_BASE}/slipstream-upgrade-9.9.9.zip"
+PATH="${WS_PACK}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_PACK" \
+  bash "${WS_PACK}/scripts/pack-release.sh" --skip-images --skip-ruleset -o "$UPD_ZIP" >/dev/null 2>&1
+
+PATH="${WS_SETUP}/bin:${PATH}" \
+  SLIPSTREAM_ROOT="$WS_SETUP" \
+  SLIPSTREAM_SKIP_ROOT_CHECK=1 \
+  SLIPSTREAM_LOCK_DIR="${WS_SETUP}/locks" \
+  bash "${WS_SETUP}/scripts/self-update.sh" --zip "$UPD_ZIP" --skip-reload >/dev/null 2>&1
+
+assert_eq "9.9.9" "$(tr -d '[:space:]' < "${WS_SETUP}/VERSION")" "self-update.sh 成功更新 VERSION"
+assert_contains "$(cat "${WS_SETUP}/config/custom-rules.yaml")" "MY_CUSTOM_RULE_MARKER" "self-update.sh 完整保留 custom-rules.yaml"
+assert_eq "1" "$( [[ -s "${WS_SETUP}/runtime/slipstream.db" ]] && echo 1 || echo 0 )" "self-update.sh 完整保留 SQLite 数据库"
+assert_contains "$(cat "${WS_SETUP}/.env")" "VM_STATIC_IP=192.168.50.2/24" "self-update.sh 完整保留 .env 配置"
+
 echo ""
 echo "========================================"
 printf '测试结果: %d 通过, %d 失败\n' "$PASS_COUNT" "$FAIL_COUNT"

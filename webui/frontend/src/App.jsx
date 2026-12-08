@@ -285,6 +285,13 @@ export default function App() {
                   ]
                     .filter(Boolean)
                     .join(' ｜ ')}
+                  action={
+                    upd.slipstream_has_update ? (
+                      <Button size="small" type="primary" onClick={() => setActiveKey('overview')}>
+                        前往一键更新
+                      </Button>
+                    ) : null
+                  }
                 />
               )}
 

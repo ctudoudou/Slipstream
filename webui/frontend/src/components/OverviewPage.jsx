@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Button, Card, Col, Descriptions, Row, Space, Statistic, Tag, Typography, message } from 'antd';
+import { Button, Card, Col, Descriptions, Popconfirm, Row, Space, Statistic, Tag, Typography, message } from 'antd';
 import {
   CheckCircleOutlined,
+  CloudDownloadOutlined,
   CloudSyncOutlined,
   CloseCircleOutlined,
   ReloadOutlined,
@@ -119,6 +120,21 @@ export default function OverviewPage({ status, onRefresh, onLog, onUnauthorized 
           >
             检查版本更新
           </Button>
+          <Popconfirm
+            title="确认立即更新 Slipstream 到最新版本？"
+            description="更新会保留 .env、SQLite 数据库与自定义规则，完成后自动重启管理控制台。"
+            okText="开始更新"
+            cancelText="取消"
+            onConfirm={() => runAction('self-update', '/api/actions/self-update', {}, '一键自更新 Slipstream')}
+          >
+            <Button
+              type={upd?.slipstream_has_update ? 'primary' : 'default'}
+              icon={<CloudDownloadOutlined />}
+              loading={busyKey === 'self-update'}
+            >
+              {upd?.slipstream_has_update ? `立即更新至 ${upd.slipstream_latest}` : '一键更新程序'}
+            </Button>
+          </Popconfirm>
         </Space>
       </Card>
 

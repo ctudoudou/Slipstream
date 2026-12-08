@@ -58,6 +58,9 @@ fetch_github_latest_json() {
   local repo="$1"
   local url="https://api.github.com/repos/${repo}/releases/latest"
   local -a base_args=(-fsSL --connect-timeout 5 --max-time 12 -H "Accept: application/vnd.github+json" -A "Slipstream-Updater")
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    base_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
   local out=""
 
   # 优先尝试本机已运行的代理（国内环境最稳），再尝试外部代理，最后尝试直连
@@ -202,6 +205,18 @@ main() {
     printf '检查时间   : %s\n' "$checked_at"
     printf 'Slipstream : 当前 v%s | 最新 %s | 有更新=%s\n' "$slip_cur" "${slip_latest:-<获取失败/暂无发布>}" "$slip_has_update"
     printf 'mihomo 内核: 当前 %s | 最新 %s | 有更新=%s\n' "$mihomo_cur" "${mihomo_latest:-<获取失败>}" "$mihomo_has_update"
+  fi
+
+  if [[ "${AUTO_UPDATE_ENABLE:-false}" == "true" && "$slip_has_update" == "true" && -n "$slip_latest" ]]; then
+    log_info "已开启 AUTO_UPDATE_ENABLE=true，检测到新版本 ${slip_latest}，正在自动执行 self-update.sh..."
+    if "${SLIPSTREAM_ROOT}/scripts/self-update.sh" --tag "$slip_latest"; then
+      log_info "自动静默升级至 ${slip_latest} 完成。"
+    else
+      log_error "自动升级至 ${slip_latest} 失败，请人工排查。"
+      if [[ "$NO_NOTIFY" -eq 0 ]]; then
+        send_notify "warning" "Slipstream 自动更新失败" "尝试自动升级至 ${slip_latest} 失败，请查看 journalctl -u slipstream-check-update.service。"
+      fi
+    fi
   fi
 }
 

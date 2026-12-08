@@ -103,6 +103,8 @@ EDITABLE_ENV_KEYS = (
     "HEALTH_FAIL_THRESHOLD",
     "HEALTH_RESTART_COOLDOWN",
     "UPDATE_CHECK_REPO",
+    "GITHUB_TOKEN",
+    "AUTO_UPDATE_ENABLE",
     "NOTIFY_TYPE",
     "TG_BOT_TOKEN",
     "TG_CHAT_ID",
@@ -156,6 +158,8 @@ def read_env_dict():
         "HEALTH_FAIL_THRESHOLD": "3",
         "HEALTH_RESTART_COOLDOWN": "600",
         "UPDATE_CHECK_REPO": "ctudoudou/Slipstream",
+        "GITHUB_TOKEN": "",
+        "AUTO_UPDATE_ENABLE": "false",
         "NOTIFY_TYPE": "none",
         "TG_BOT_TOKEN": "",
         "TG_CHAT_ID": "",
@@ -1315,6 +1319,23 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "output": out,
                     "update_status": read_update_status(),
                 },
+            )
+            return
+
+        if path == "/api/actions/self-update":
+            db = get_db()
+            cmd = [os.path.join(ROOT_DIR, "scripts", "self-update.sh"), "--from-webui"]
+            tag = str(body.get("tag", "")).strip()
+            if tag:
+                if not re.match(r"^v?[0-9A-Za-z._-]+$", tag):
+                    self._send_json(400, {"error": "无效的版本标签格式"})
+                    return
+                cmd.extend(["--tag", tag])
+            rc, out, elapsed_ms = run_script(cmd, timeout=240)
+            db.record_audit_log("self_update", rc == 0, elapsed_ms, out)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
             )
             return
 

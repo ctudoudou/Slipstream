@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Card, Col, Form, Input, InputNumber, Row, Select, Space, message } from 'antd';
+import { Button, Card, Col, Form, Input, InputNumber, Row, Select, Space, Switch, message } from 'antd';
 import { BellOutlined, SaveOutlined } from '@ant-design/icons';
 import { apiRequest, formatDuration } from '../api';
 
@@ -20,6 +20,8 @@ export default function NotifyPage({ config, onSaved, onLog, onUnauthorized }) {
         TG_BOT_TOKEN: config.TG_BOT_TOKEN || '',
         TG_CHAT_ID: config.TG_CHAT_ID || '',
         UPDATE_CHECK_REPO: config.UPDATE_CHECK_REPO || 'ctudoudou/Slipstream',
+        GITHUB_TOKEN: config.GITHUB_TOKEN || '',
+        AUTO_UPDATE_ENABLE: config.AUTO_UPDATE_ENABLE === 'true',
       });
     }
   }, [config, form]);
@@ -40,6 +42,8 @@ export default function NotifyPage({ config, onSaved, onLog, onUnauthorized }) {
             TG_BOT_TOKEN: (vals.TG_BOT_TOKEN || '').trim(),
             TG_CHAT_ID: (vals.TG_CHAT_ID || '').trim(),
             UPDATE_CHECK_REPO: (vals.UPDATE_CHECK_REPO || '').trim(),
+            GITHUB_TOKEN: (vals.GITHUB_TOKEN || '').trim(),
+            AUTO_UPDATE_ENABLE: vals.AUTO_UPDATE_ENABLE ? 'true' : 'false',
           },
           apply: false,
         },
@@ -129,13 +133,36 @@ export default function NotifyPage({ config, onSaved, onLog, onUnauthorized }) {
           </Row>
         )}
 
-        <Form.Item
-          label="自动检查更新 GitHub 仓库 (UPDATE_CHECK_REPO)"
-          name="UPDATE_CHECK_REPO"
-          extra="每日定时对比该仓库最新 Release 与当前 VERSION。"
-        >
-          <Input placeholder="ctudoudou/Slipstream" />
-        </Form.Item>
+        <Row gutter={16}>
+          <Col xs={24} md={10}>
+            <Form.Item
+              label="自动检查更新 GitHub 仓库 (UPDATE_CHECK_REPO)"
+              name="UPDATE_CHECK_REPO"
+              extra="每日定时对比该仓库最新 Release 与当前 VERSION。"
+            >
+              <Input placeholder="ctudoudou/Slipstream" />
+            </Form.Item>
+          </Col>
+          <Col xs={24} md={9}>
+            <Form.Item
+              label="GitHub Token（可选，私有仓库查更新与下载必需）"
+              name="GITHUB_TOKEN"
+              extra="仅需对仓库的只读 Contents 权限。"
+            >
+              <Input.Password placeholder="github_pat_..." />
+            </Form.Item>
+          </Col>
+          <Col xs={24} md={5}>
+            <Form.Item
+              label="发现新版本自动更新"
+              name="AUTO_UPDATE_ENABLE"
+              valuePropName="checked"
+              extra="开启后每日定时自动静默升级"
+            >
+              <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+            </Form.Item>
+          </Col>
+        </Row>
 
         <Space wrap>
           <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>
