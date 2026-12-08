@@ -28,6 +28,7 @@ import {
   LinkOutlined,
   LockOutlined,
   LogoutOutlined,
+  SafetyOutlined,
   SwapOutlined,
 } from '@ant-design/icons';
 import {
@@ -41,6 +42,7 @@ import {
 import OverviewPage from './components/OverviewPage';
 import SubscriptionPage from './components/SubscriptionPage';
 import RoutingPage from './components/RoutingPage';
+import DnsPage from './components/DnsPage';
 import RulesPage from './components/RulesPage';
 import TrafficPage from './components/TrafficPage';
 import NotifyPage from './components/NotifyPage';
@@ -224,6 +226,7 @@ export default function App() {
                 { key: 'traffic', icon: <SwapOutlined />, label: '代理记录' },
                 { key: 'sub', icon: <ApiOutlined />, label: '机场订阅' },
                 { key: 'routing', icon: <GlobalOutlined />, label: '区域与分流' },
+                { key: 'dns', icon: <SafetyOutlined />, label: 'DNS 与去广告' },
                 { key: 'rules', icon: <FileProtectOutlined />, label: '规则与预览' },
                 { key: 'notify', icon: <BellOutlined />, label: '告警与巡检' },
                 { key: 'backups', icon: <HistoryOutlined />, label: '备份与回滚' },
@@ -338,6 +341,14 @@ export default function App() {
               <div style={{ display: activeKey === 'routing' ? 'block' : 'none' }}>
                 <RoutingPage
                   active={activeKey === 'routing'}
+                  onApplied={loadAll}
+                  onLog={handleLog}
+                  onUnauthorized={handleUnauthorized}
+                />
+              </div>
+              <div style={{ display: activeKey === 'dns' ? 'block' : 'none' }}>
+                <DnsPage
+                  active={activeKey === 'dns'}
                   onApplied={loadAll}
                   onLog={handleLog}
                   onUnauthorized={handleUnauthorized}

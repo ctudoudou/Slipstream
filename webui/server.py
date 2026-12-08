@@ -31,6 +31,7 @@ ENV_FILE = os.path.join(ROOT_DIR, ".env")
 CUSTOM_RULES_FILE = os.path.join(ROOT_DIR, "config", "custom-rules.yaml")
 SUBSCRIPTIONS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "subscriptions.json")
 ROUTING_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "routing.json")
+DNS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "dns.json")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
 DIST_DIR = os.path.join(WEBUI_DIR, "dist")
 FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
@@ -52,7 +53,93 @@ def get_db():
         _DB_INSTANCE.bootstrap_if_empty(editable_defaults, rules_text)
         sync_subscriptions_export(_DB_INSTANCE, sync_env=False)
         sync_routing_export(_DB_INSTANCE)
+        sync_dns_export(_DB_INSTANCE)
     return _DB_INSTANCE
+
+
+def sync_dns_export(db):
+    """将 SQLite 中的 DNS 与去广告配置原子导出到 runtime/dns.json。"""
+    cfg = db.get_dns_config()
+    os.makedirs(os.path.dirname(DNS_JSON_FILE), exist_ok=True)
+    tmp_path = "{}.tmp.{}".format(DNS_JSON_FILE, os.getpid())
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, DNS_JSON_FILE)
+    return cfg
+
+
+def validate_dns_payload(body):
+    errors = []
+    if "adblock_action" in body and body["adblock_action"] not in ("REJECT", "REJECT-DROP"):
+        errors.append("去广告动作必须为 REJECT 或 REJECT-DROP")
+    if "adblock_ruleset_url" in body:
+        u = str(body.get("adblock_ruleset_url") or "").strip()
+        if u and not re.match(r"^https?://\S+$", u):
+            errors.append("自定义广告规则集 URL 必须为有效的 http(s):// 地址")
+    if "cache_algorithm" in body and body["cache_algorithm"] not in ("arc", "lru"):
+        errors.append("DNS 缓存算法必须为 arc 或 lru")
+    if "default_nameserver" in body:
+        ns_list = body.get("default_nameserver") or []
+        if not isinstance(ns_list, list) or len(ns_list) == 0:
+            errors.append("default_nameserver 至少需要 1 个引导 DNS IP")
+        else:
+            for ip in ns_list:
+                try:
+                    ip_obj = ipaddress.ip_address(str(ip).strip())
+                    if ip_obj.is_loopback:
+                        errors.append("default_nameserver 不能填写回环地址 {}".format(ip))
+                except ValueError:
+                    errors.append("default_nameserver 必须为有效 IP: {}".format(ip))
+    if "nameserver" in body:
+        ns_list = body.get("nameserver") or []
+        if not isinstance(ns_list, list) or len(ns_list) == 0:
+            errors.append("nameserver 至少需要 1 个上游 DNS")
+    if "hosts" in body:
+        hosts = body.get("hosts") or []
+        if not isinstance(hosts, list):
+            errors.append("hosts 必须为数组")
+        else:
+            for item in hosts:
+                dom = str((item or {}).get("domain", "")).strip()
+                ip = str((item or {}).get("ip", "")).strip()
+                if not dom or "\n" in dom or " " in dom:
+                    errors.append("无效的 Hosts 域名: {}".format(dom))
+                try:
+                    ipaddress.ip_address(ip)
+                except ValueError:
+                    errors.append("无效的 Hosts IP: {}".format(ip))
+    return errors
+
+
+def test_local_dns_query(domain):
+    dom = (domain or "").strip()
+    dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].split(":", 1)[0]
+    if not dom or not re.match(r"^[A-Za-z0-9._-]+$", dom):
+        return {"ok": False, "error": "请输入有效的测试域名", "elapsed_ms": 0}
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["dig", "+short", "+time=3", "+tries=1", "@127.0.0.1", dom, "A"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=5,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        answers = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        is_fake_ip = any(a.startswith("198.18.") for a in answers)
+        return {
+            "ok": proc.returncode == 0 and len(answers) > 0,
+            "domain": dom,
+            "answers": answers,
+            "is_fake_ip": is_fake_ip,
+            "elapsed_ms": elapsed_ms,
+            "error": "" if answers else ((proc.stderr or "").strip() or "无解析结果或本地 53 端口未响应"),
+        }
+    except Exception as exc:
+        return {"ok": False, "domain": dom, "answers": [], "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
 
 
 def sync_routing_export(db):
@@ -1140,6 +1227,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/dns":
+            db = get_db()
+            self._send_json(200, {"dns": db.get_dns_config()})
+            return
+
         if path == "/api/proxy-records":
             poll_mihomo_connections_once()
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1270,6 +1362,51 @@ class AdminHandler(BaseHTTPRequestHandler):
             updated = db.update_service_route(sid, fields)
             sync_routing_export(db)
             self._send_json(200, {"ok": True, "service": updated})
+            return
+
+        if path == "/api/dns":
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            dns_payload = body.get("dns") if isinstance(body.get("dns"), dict) else body
+            errors = validate_dns_payload(dns_payload)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            cleaned = {
+                "adblock_enabled": bool(dns_payload.get("adblock_enabled", True)),
+                "adblock_action": str(dns_payload.get("adblock_action", "REJECT")).strip(),
+                "adblock_ruleset_url": str(dns_payload.get("adblock_ruleset_url", "")).strip(),
+                "cache_algorithm": str(dns_payload.get("cache_algorithm", "arc")).strip(),
+                "use_hosts": bool(dns_payload.get("use_hosts", True)),
+                "default_nameserver": [str(x).strip() for x in (dns_payload.get("default_nameserver") or []) if str(x).strip()],
+                "nameserver": [str(x).strip() for x in (dns_payload.get("nameserver") or []) if str(x).strip()],
+                "extra_fake_ip_filter": [str(x).strip() for x in (dns_payload.get("extra_fake_ip_filter") or []) if str(x).strip()],
+                "hosts": [
+                    {"domain": str(h.get("domain", "")).strip(), "ip": str(h.get("ip", "")).strip()}
+                    for h in (dns_payload.get("hosts") or [])
+                    if isinstance(h, dict) and str(h.get("domain", "")).strip() and str(h.get("ip", "")).strip()
+                ],
+            }
+            db = get_db()
+            saved = db.set_dns_config(cleaned)
+            sync_dns_export(db)
+
+            apply_now = bool(body.get("apply", False))
+            if not apply_now:
+                db.record_audit_log("save_dns", True, 0, "DNS 与去广告配置已保存到 SQLite")
+                self._send_json(200, {"ok": True, "saved": True, "dns": saved, "elapsed_ms": 0, "output": "DNS 与去广告配置已保存"})
+                return
+
+            cmd = [os.path.join(ROOT_DIR, "scripts", "update.sh")]
+            rc, out, elapsed_ms = run_script(cmd)
+            db.record_audit_log("apply_dns", rc == 0, elapsed_ms, out)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "saved": True, "dns": saved, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+            )
             return
 
         if path == "/api/config":
@@ -1426,6 +1563,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             db.record_subscription_test(sub["url"], result)
             updated_sub = db.update_subscription_test_result(sub_id, result)
             result["subscription"] = updated_sub
+            self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if path == "/api/dns/test":
+            domain = str(body.get("domain", "")).strip()
+            result = test_local_dns_query(domain)
             self._send_json(200 if result.get("ok") else 422, result)
             return
 

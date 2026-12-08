@@ -699,6 +699,22 @@ kr = db.create_region_group("🇰🇷 韩国", strategy="load-balance", filter_r
 assert db.get_region_group(kr["id"])["strategy"] == "load-balance"
 server.sync_routing_export(db)
 assert os.path.isfile(os.path.join("${WS_SETUP}", "runtime", "routing.json"))
+
+# 测试 DNS 优化与广告拦截配置、校验与 dns.json 导出
+assert len(server.validate_dns_payload({"default_nameserver": ["127.0.0.1"]})) > 0, "should reject loopback default_nameserver"
+dns_cfg = db.set_dns_config({
+    "adblock_enabled": True,
+    "adblock_action": "REJECT-DROP",
+    "cache_algorithm": "arc",
+    "use_hosts": True,
+    "default_nameserver": ["223.5.5.5", "119.29.29.29"],
+    "nameserver": ["quic://dns.alidns.com:853", "https://doh.pub/dns-query"],
+    "extra_fake_ip_filter": ["+.nintendo.net"],
+    "hosts": [{"domain": "nas.lan", "ip": "192.168.8.10"}],
+})
+assert dns_cfg["cache_algorithm"] == "arc"
+server.sync_dns_export(db)
+assert os.path.isfile(os.path.join("${WS_SETUP}", "runtime", "dns.json"))
 PYEOF
   pass "webui/server.py SQLite 多机场、订阅解析、规则体检修复与命中预览全部通过"
 fi
@@ -706,7 +722,7 @@ fi
 # 8.5 验证多机场 + 区域策略组 + 业务服务分流渲染到 config.yaml
 cp -f "${WS_UPD}/runtime/providers/primary.yaml" "${WS_SETUP}/runtime/providers/sub_1.yaml"
 cp -f "${WS_UPD}/runtime/providers/primary.yaml" "${WS_SETUP}/runtime/providers/sub_2.yaml"
-for sf in svc-ai.mrs svc-youtube.mrs svc-netflix.mrs svc-telegram.mrs svc-telegram-ip.mrs svc-github.mrs svc-google.mrs svc-apple.mrs; do
+for sf in adblock.mrs svc-ai.mrs svc-youtube.mrs svc-netflix.mrs svc-telegram.mrs svc-telegram-ip.mrs svc-github.mrs svc-google.mrs svc-apple.mrs; do
   printf '0123456789abcdef0123456789abcdef' > "${WS_SETUP}/runtime/ruleset/${sf}"
 done
 PATH="${WS_SETUP}/bin:${PATH}" \
@@ -725,6 +741,10 @@ assert_contains "$multi_cfg" 'name: "🇰🇷 韩国"' "区域策略组渲染自
 assert_contains "$multi_cfg" 'strategy: consistent-hashing' "load-balance 区域组配置一致性哈希"
 assert_contains "$multi_cfg" 'RULE-SET,svc-netflix,Netflix' "业务服务分流规则注入 Netflix"
 assert_contains "$multi_cfg" 'RULE-SET,svc-telegram-ip,Telegram,no-resolve' "业务服务分流规则注入 Telegram IP"
+assert_contains "$multi_cfg" 'cache-algorithm: arc' "DNS 优化启用 ARC 缓存算法"
+assert_contains "$multi_cfg" '"nas.lan": 192.168.8.10' "内网 Hosts 静态解析正确渲染"
+assert_contains "$multi_cfg" '"+.nintendo.net"' "自定义 Fake-IP 排除白名单正确渲染"
+assert_contains "$multi_cfg" 'RULE-SET,adblock,REJECT-DROP' "去广告规则集正确注入"
 assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual 组汇总全部启用机场"
 
 # 8.6 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）

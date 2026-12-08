@@ -130,6 +130,12 @@ class SlipstreamDB:
                     priority INTEGER NOT NULL DEFAULT 100,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS dns_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    config_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
         try:
@@ -183,6 +189,58 @@ class SlipstreamDB:
                     )
 
         self.seed_default_routing_if_empty()
+        self.seed_default_dns_if_empty()
+
+    @staticmethod
+    def default_dns_config():
+        return {
+            "adblock_enabled": True,
+            "adblock_action": "REJECT",
+            "adblock_ruleset_url": "",
+            "cache_algorithm": "arc",
+            "use_hosts": True,
+            "default_nameserver": ["223.5.5.5", "119.29.29.29"],
+            "nameserver": [
+                "https://dns.alidns.com/dns-query",
+                "https://doh.pub/dns-query",
+            ],
+            "extra_fake_ip_filter": [],
+            "hosts": [],
+        }
+
+    def seed_default_dns_if_empty(self):
+        now = self._now()
+        with self._connect() as conn:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM dns_config WHERE id = 1").fetchone()["cnt"] == 0:
+                conn.execute(
+                    "INSERT INTO dns_config (id, config_json, updated_at) VALUES (1, ?, ?)",
+                    (json.dumps(self.default_dns_config(), ensure_ascii=False), now),
+                )
+
+    def get_dns_config(self):
+        base = self.default_dns_config()
+        with self._connect() as conn:
+            row = conn.execute("SELECT config_json FROM dns_config WHERE id = 1").fetchone()
+            if row:
+                try:
+                    loaded = json.loads(row["config_json"])
+                    if isinstance(loaded, dict):
+                        base.update(loaded)
+                except Exception:
+                    pass
+        return base
+
+    def set_dns_config(self, cfg):
+        merged = self.default_dns_config()
+        if isinstance(cfg, dict):
+            merged.update(cfg)
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO dns_config (id, config_json, updated_at) VALUES (1, ?, ?)",
+                (json.dumps(merged, ensure_ascii=False), now),
+            )
+        return merged
 
     def seed_default_routing_if_empty(self, force=False):
         """预置业内成熟（ACL4SSR / MetaCubeX）的区域转发组与业务服务分流规则。"""
