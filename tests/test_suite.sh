@@ -737,6 +737,7 @@ assert_contains "$multi_cfg" 'path: ./providers/sub_2.yaml' "多机场渲染注�
 assert_not_contains "$multi_cfg" 'sub_3.yaml' "多机场渲染跳过已停用的机场"
 assert_contains "$multi_cfg" '"Auto-主力机场", "Auto-日本专线"' "多机场 Proxy 组按优先级包含全部启用机场"
 assert_contains "$multi_cfg" 'name: "🇭🇰 香港"' "区域策略组渲染香港 url-test 组"
+assert_contains "$multi_cfg" "filter: '(?i)(港|HK|Hong\\s?Kong|🇭🇰)'" "区域过滤正则使用 YAML 单引号避免 \\s 转义报错"
 assert_contains "$multi_cfg" 'name: "🇰🇷 韩国"' "区域策略组渲染自定义韩国 load-balance 组"
 assert_contains "$multi_cfg" 'strategy: consistent-hashing' "load-balance 区域组配置一致性哈希"
 assert_contains "$multi_cfg" 'RULE-SET,svc-netflix,Netflix' "业务服务分流规则注入 Netflix"

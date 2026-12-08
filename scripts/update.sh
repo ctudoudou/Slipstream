@@ -684,7 +684,8 @@ EOF
     exclude-filter: "(?i)(剩余|流量|过期|到期|官网|重置|通知|群组)"
 EOF
               if [[ -n "${ROUTING_REGION_FILTERS[$r_idx]}" ]]; then
-                printf '    filter: "%s"\n' "${ROUTING_REGION_FILTERS[$r_idx]}" >> "$tmp_multi"
+                local escaped_filter="${ROUTING_REGION_FILTERS[$r_idx]//\'/\'\'}"
+                printf "    filter: '%s'\n" "$escaped_filter" >> "$tmp_multi"
               fi
               case "$r_strat" in
                 url-test)
