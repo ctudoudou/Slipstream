@@ -33,6 +33,7 @@ CUSTOM_RULES_FILE = os.path.join(ROOT_DIR, "config", "custom-rules.yaml")
 SUBSCRIPTIONS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "subscriptions.json")
 ROUTING_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "routing.json")
 DNS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "dns.json")
+DEVICES_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "devices.json")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
 DIST_DIR = os.path.join(WEBUI_DIR, "dist")
 FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
@@ -55,7 +56,211 @@ def get_db():
         sync_subscriptions_export(_DB_INSTANCE, sync_env=False)
         sync_routing_export(_DB_INSTANCE)
         sync_dns_export(_DB_INSTANCE)
+        sync_devices_export(_DB_INSTANCE)
     return _DB_INSTANCE
+
+
+def sync_devices_export(db):
+    """将 SQLite 中的局域网设备策略导出到 runtime/devices.json。"""
+    devs = db.list_devices()
+    os.makedirs(os.path.dirname(DEVICES_JSON_FILE), exist_ok=True)
+    tmp_path = "{}.tmp.{}".format(DEVICES_JSON_FILE, os.getpid())
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(devs, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, DEVICES_JSON_FILE)
+    return devs
+
+
+def read_arp_mac_map():
+    """轻量读取宿主机 ARP 缓存以自动补充设备 MAC 地址。"""
+    mac_map = {}
+    if os.path.isfile("/proc/net/arp"):
+        try:
+            with open("/proc/net/arp", "r", encoding="utf-8") as fh:
+                for line in fh.readlines()[1:]:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] != "00:00:00:00:00:00":
+                        mac_map[parts[0]] = parts[3]
+        except Exception:
+            pass
+    return mac_map
+
+
+def check_node_unlock_matrix(db, provider_slug, node_name):
+    """临时经目标节点探测 ChatGPT / Claude / Gemini / Netflix / Disney+ / YouTube 真实解锁状态。"""
+    env_data = read_env_dict()
+    api_port = env_data.get("API_PORT", "9090")
+    api_secret = env_data.get("API_SECRET", "")
+    mixed_port = env_data.get("MIXED_PORT", "7890")
+
+    proxy_before = fetch_clash_json(api_port, api_secret, "/proxies/Proxy") or {}
+    manual_before = fetch_clash_json(api_port, api_secret, "/proxies/Manual") or {}
+    prev_proxy = proxy_before.get("now")
+    prev_manual = manual_before.get("now")
+
+    def probe_http(url, max_bytes=4096):
+        cmd = [
+            "curl",
+            "-sSL",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "7",
+            "-A",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "-x",
+            "http://127.0.0.1:{}".format(mixed_port),
+            "-w",
+            "\n__HTTP_CODE__:%{http_code}",
+            url,
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=9)
+            out = proc.stdout or ""
+            code = "000"
+            m = re.search(r"__HTTP_CODE__:(\d{3})", out)
+            if m:
+                code = m.group(1)
+                out = out[: m.start()]
+            return code, out[:max_bytes]
+        except Exception:
+            return "000", ""
+
+    t0 = time.monotonic()
+    unlock = {}
+    try:
+        fetch_clash_json(api_port, api_secret, "/proxies/Manual", method="PUT", body_obj={"name": node_name})
+        fetch_clash_json(api_port, api_secret, "/proxies/Proxy", method="PUT", body_obj={"name": "Manual"})
+
+        # 1. ChatGPT
+        c_code, c_body = probe_http("https://ios.chat.openai.com/public-api/mobile/server_status/v1")
+        if c_code in ("200", "401") and "unsupported_country" not in c_body.lower():
+            unlock["chatgpt"] = "yes"
+        elif c_code == "000":
+            unlock["chatgpt"] = "timeout"
+        else:
+            unlock["chatgpt"] = "no"
+
+        # 2. Claude
+        cl_code, cl_body = probe_http("https://claude.ai/login")
+        if cl_code in ("200", "302") and "app-unavailable" not in cl_body.lower():
+            unlock["claude"] = "yes"
+        elif cl_code == "000":
+            unlock["claude"] = "timeout"
+        else:
+            unlock["claude"] = "no"
+
+        # 3. Gemini
+        g_code, g_body = probe_http("https://gemini.google.com/")
+        if g_code == "200" and "45631641,null,true" in g_body:
+            unlock["gemini"] = "yes"
+        elif g_code in ("200", "302"):
+            unlock["gemini"] = "yes"
+        elif g_code == "000":
+            unlock["gemini"] = "timeout"
+        else:
+            unlock["gemini"] = "no"
+
+        # 4. Netflix (80018499 = Breaking Bad, 非自制剧，200=全解锁, 404=仅自制)
+        nf_code, _ = probe_http("https://www.netflix.com/title/80018499")
+        if nf_code == "200":
+            unlock["netflix"] = "full"
+        elif nf_code == "404":
+            unlock["netflix"] = "originals"
+        elif nf_code == "000":
+            unlock["netflix"] = "timeout"
+        else:
+            unlock["netflix"] = "no"
+
+        # 5. Disney+
+        dp_code, dp_body = probe_http("https://www.disneyplus.com/")
+        if dp_code == "200" and "unavailable" not in dp_body.lower():
+            unlock["disney"] = "yes"
+        elif dp_code == "000":
+            unlock["disney"] = "timeout"
+        else:
+            unlock["disney"] = "no"
+
+        # 6. YouTube Premium
+        yt_code, yt_body = probe_http("https://www.youtube.com/premium", max_bytes=32768)
+        m_cc = re.search(r'"countryCode"\s*:\s*"([A-Z]{2})"', yt_body)
+        if yt_code == "200":
+            unlock["youtube"] = m_cc.group(1) if m_cc else "yes"
+        elif yt_code == "000":
+            unlock["youtube"] = "timeout"
+        else:
+            unlock["youtube"] = "no"
+
+        node_key = "{}::{}".format(provider_slug, node_name)
+        profile = db.upsert_node_profile(
+            node_key,
+            {"provider_slug": provider_slug, "node_name": node_name, "unlock": unlock},
+        )
+        return {"ok": True, "elapsed_ms": int((time.monotonic() - t0) * 1000), "unlock": unlock, "profile": profile}
+    except Exception as exc:
+        return {"ok": False, "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
+    finally:
+        if prev_manual:
+            fetch_clash_json(api_port, api_secret, "/proxies/Manual", method="PUT", body_obj={"name": prev_manual})
+        if prev_proxy:
+            fetch_clash_json(api_port, api_secret, "/proxies/Proxy", method="PUT", body_obj={"name": prev_proxy})
+
+
+def run_sentinel_scan(db):
+    """异常流量哨兵扫描：检测单设备突发大流量与高频广告拦截。"""
+    cfg = db.get_sentinel_config()
+    if not cfg.get("enabled", True):
+        return {"scanned": False, "new_events": 0}
+
+    analytics = db.get_traffic_analytics(hours=1)
+    spike_bytes = int(cfg.get("traffic_spike_mb", 500) or 500) * 1024 * 1024
+    new_events = 0
+
+    for dev in analytics.get("devices") or []:
+        if dev["total"] >= spike_bytes:
+            mb = round(dev["total"] / (1024 * 1024), 1)
+            label = "{} ({})".format(dev.get("alias"), dev["name"]) if dev.get("alias") else dev["name"]
+            created = db.add_sentinel_event(
+                "traffic_spike",
+                "warning",
+                dev["name"],
+                "设备流量突发告警: {} ({} MB/小时)".format(label, mb),
+                "设备 {} 最近 1 小时累计消耗 {} MB 流量，超过预设阈值 {} MB。".format(label, mb, cfg.get("traffic_spike_mb", 500)),
+            )
+            if created:
+                new_events += 1
+                run_script(
+                    [
+                        os.path.join(ROOT_DIR, "scripts", "lib", "notify.sh"),
+                        "warning",
+                        "Slipstream 流量异常告警",
+                        "设备 {} 最近 1 小时消耗 {} MB 流量，请留意是否异常同步或偷跑。".format(label, mb),
+                    ],
+                    timeout=10,
+                )
+
+    # 检测高频广告拦截/REJECT 异常
+    ad_thresh = int(cfg.get("adblock_burst_threshold", 50) or 50)
+    rej = db.list_proxy_records(policy="REJECT", limit=300)
+    per_ip = {}
+    for rec in rej.get("records") or []:
+        sip = rec.get("source_ip") or ""
+        if sip:
+            per_ip[sip] = per_ip.get(sip, 0) + 1
+    for sip, cnt in per_ip.items():
+        if cnt >= ad_thresh:
+            created = db.add_sentinel_event(
+                "adblock_burst",
+                "info",
+                sip,
+                "高频广告/拦截请求: {} ({} 次)".format(sip, cnt),
+                "设备 {} 近期触发 {} 次 REJECT 拦截（超过阈值 {} 次），可能存在流氓 App 频繁上报。".format(sip, cnt, ad_thresh),
+            )
+            if created:
+                new_events += 1
+
+    return {"scanned": True, "new_events": new_events}
 
 
 def sync_dns_export(db):
@@ -246,6 +451,8 @@ def get_enriched_nodes(db):
                     "is_hosting": prof.get("is_hosting"),
                     "country": prof.get("country", ""),
                     "manual_override": bool(prof.get("manual_override", False)),
+                    "unlock": prof.get("unlock") or {},
+                    "unlock_checked_at": prof.get("unlock_checked_at", ""),
                 }
             )
 
@@ -1236,8 +1443,15 @@ def poll_mihomo_connections_once():
 
 def _start_connection_collector(interval=3):
     def _loop():
+        tick = 0
         while True:
             poll_mihomo_connections_once()
+            tick += 1
+            if tick % 20 == 0:
+                try:
+                    run_sentinel_scan(get_db())
+                except Exception:
+                    pass
             time.sleep(interval)
 
     t = threading.Thread(target=_loop, name="slipstream-conn-collector", daemon=True)
@@ -1520,6 +1734,32 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, db.get_traffic_analytics(hours=hours))
             return
 
+        if path == "/api/devices":
+            db = get_db()
+            arp_map = read_arp_mac_map()
+            devs = db.list_devices()
+            for d in devs:
+                if not d.get("mac") and d["ip"] in arp_map:
+                    d["mac"] = arp_map[d["ip"]]
+            self._send_json(200, {"devices": devs})
+            return
+
+        if path == "/api/sentinel":
+            db = get_db()
+            events = db.list_sentinel_events(50)
+            unread = sum(1 for e in events if not e.get("acknowledged"))
+            self._send_json(200, {"config": db.get_sentinel_config(), "events": events, "unread_count": unread})
+            return
+
+        if path == "/api/tailscale/status":
+            rc, out, _ = run_script([os.path.join(ROOT_DIR, "scripts", "tailscale-setup.sh"), "status"], timeout=15)
+            try:
+                data = json.loads(out)
+            except Exception:
+                data = {"installed": False, "running": False, "backend_state": "Error", "error": out}
+            self._send_json(200, data)
+            return
+
         if path == "/api/proxy-records":
             poll_mihomo_connections_once()
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1718,6 +1958,48 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "profile": saved})
             return
 
+        if path == "/api/devices":
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            ip = str(body.get("ip", "")).strip()
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                self._send_json(400, {"error": "无效的设备 IP 地址"})
+                return
+            db = get_db()
+            saved = db.upsert_device(
+                ip=ip,
+                alias=str(body.get("alias", "")).strip()[:40],
+                category=str(body.get("category", "other")).strip() or "other",
+                mac=str(body.get("mac", "")).strip(),
+                policy_override=str(body.get("policy_override", "")).strip(),
+            )
+            sync_devices_export(db)
+            self._send_json(200, {"ok": True, "device": saved})
+            return
+
+        if path == "/api/sentinel/config":
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            db = get_db()
+            saved = db.set_sentinel_config(
+                {
+                    "enabled": bool(body.get("enabled", True)),
+                    "notify_new_device": bool(body.get("notify_new_device", True)),
+                    "traffic_spike_mb": max(10, int(body.get("traffic_spike_mb", 500) or 500)),
+                    "adblock_burst_threshold": max(5, int(body.get("adblock_burst_threshold", 50) or 50)),
+                }
+            )
+            self._send_json(200, {"ok": True, "config": saved})
+            return
+
         if path == "/api/config":
             try:
                 body = self._read_json_body()
@@ -1911,6 +2193,50 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200 if result.get("ok") else 422, result)
             return
 
+        if path == "/api/nodes/check-unlock":
+            provider_slug = str(body.get("provider_slug", "")).strip()
+            node_name = str(body.get("node_name", "")).strip()
+            if not provider_slug or not node_name:
+                self._send_json(400, {"error": "provider_slug 与 node_name 不能为空"})
+                return
+            db = get_db()
+            result = check_node_unlock_matrix(db, provider_slug, node_name)
+            self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if path == "/api/sentinel/scan":
+            db = get_db()
+            res = run_sentinel_scan(db)
+            self._send_json(200, {"ok": True, **res, "events": db.list_sentinel_events(50)})
+            return
+
+        if path == "/api/sentinel/ack":
+            db = get_db()
+            db.ack_all_sentinel_events()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/tailscale/action":
+            action = str(body.get("action", "")).strip()
+            if action not in ("install", "up", "down"):
+                self._send_json(400, {"error": "不支持的 Tailscale 操作"})
+                return
+            cmd = [os.path.join(ROOT_DIR, "scripts", "tailscale-setup.sh"), action]
+            if action == "up":
+                lan_cidr = str(body.get("lan_cidr", "")).strip()
+                auth_key = str(body.get("auth_key", "")).strip()
+                if lan_cidr:
+                    cmd.extend(["--lan-cidr", lan_cidr])
+                if auth_key:
+                    cmd.extend(["--auth-key", auth_key])
+                if body.get("exit_node") is False:
+                    cmd.append("--no-exit-node")
+            rc, out, elapsed_ms = run_script(cmd, timeout=180)
+            db = get_db()
+            db.record_audit_log("tailscale_" + action, rc == 0, elapsed_ms, out)
+            self._send_json(200 if rc == 0 else 500, {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out})
+            return
+
         if path == "/api/actions/probe":
             env_data = read_env_dict()
             res = run_connectivity_probe(env_data.get("MIXED_PORT", "7890"))
@@ -2073,6 +2399,15 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/api/proxy-records":
             db = get_db()
             db.clear_proxy_records()
+            self._send_json(200, {"ok": True})
+            return
+
+        m_dev_del = re.match(r"^/api/devices/([0-9a-fA-F.:]+)$", path)
+        if m_dev_del:
+            ip = m_dev_del.group(1)
+            db = get_db()
+            db.delete_device(ip)
+            sync_devices_export(db)
             self._send_json(200, {"ok": True})
             return
 

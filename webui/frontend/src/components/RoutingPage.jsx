@@ -124,6 +124,7 @@ export default function RoutingPage({ active, onApplied, onLog, onUnauthorized }
   const [applying, setApplying] = useState(false);
   const [testingNodes, setTestingNodes] = useState(false);
   const [probingKey, setProbingKey] = useState('');
+  const [unlockingKey, setUnlockingKey] = useState('');
 
   // 节点筛选条件
   const [nodeQuery, setNodeQuery] = useState('');
@@ -383,6 +384,27 @@ export default function RoutingPage({ active, onApplied, onLog, onUnauthorized }
       if (err.message !== '鉴权失败') message.error(err.message);
     } finally {
       setProbingKey('');
+    }
+  };
+
+  const handleCheckUnlock = async (rec) => {
+    setUnlockingKey(rec.node_key);
+    try {
+      const res = await apiRequest('/api/nodes/check-unlock', {
+        method: 'POST',
+        body: { provider_slug: rec.provider_slug, node_name: rec.name },
+        onUnauthorized,
+      });
+      if (res.ok) {
+        message.success(`节点「${rec.name}」解锁检测完成（用时 ${formatDuration(res.data.elapsed_ms)}）`);
+        await loadRouting();
+      } else {
+        message.error(res.data.error || '解锁检测失败');
+      }
+    } catch (err) {
+      if (err.message !== '鉴权失败') message.error(err.message);
+    } finally {
+      setUnlockingKey('');
     }
   };
 
@@ -648,19 +670,59 @@ export default function RoutingPage({ active, onApplied, onLog, onUnauthorized }
         ),
     },
     {
+      title: 'AI / 流媒体解锁',
+      key: 'unlock',
+      width: 210,
+      render: (_, rec) => {
+        const u = rec.unlock || {};
+        if (!Object.keys(u).length) {
+          return <Text type="secondary" style={{ fontSize: 12 }}>未检测</Text>;
+        }
+        const badge = (label, val) => {
+          if (!val) return null;
+          let color = 'default';
+          let text = label;
+          if (val === 'yes' || val === 'full') color = 'success';
+          else if (val === 'originals') { color = 'warning'; text = `${label}(自制)`; }
+          else if (/^[A-Z]{2}$/.test(val)) { color = 'success'; text = `${label}(${val})`; }
+          else if (val === 'no') color = 'error';
+          return <Tag key={label} color={color} style={{ margin: 0, fontSize: 11 }}>{text}</Tag>;
+        };
+        return (
+          <Space wrap size={[4, 4]}>
+            {badge('GPT', u.chatgpt)}
+            {badge('Claude', u.claude)}
+            {badge('Gemini', u.gemini)}
+            {badge('NF', u.netflix)}
+            {badge('Disney', u.disney)}
+            {badge('YT', u.youtube)}
+          </Space>
+        );
+      },
+    },
+    {
       title: '操作',
       key: 'action',
-      width: 100,
+      width: 170,
       fixed: 'right',
       render: (_, rec) => (
-        <Button
-          size="small"
-          icon={<RadarChartOutlined />}
-          loading={probingKey === rec.node_key}
-          onClick={() => handleProbeNodeIp(rec)}
-        >
-          IP 体检
-        </Button>
+        <Space size={4}>
+          <Button
+            size="small"
+            icon={<RadarChartOutlined />}
+            loading={probingKey === rec.node_key}
+            onClick={() => handleProbeNodeIp(rec)}
+          >
+            IP体检
+          </Button>
+          <Button
+            size="small"
+            loading={unlockingKey === rec.node_key}
+            onClick={() => handleCheckUnlock(rec)}
+          >
+            解锁
+          </Button>
+        </Space>
       ),
     },
   ];

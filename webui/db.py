@@ -154,8 +154,46 @@ class SlipstreamDB:
                     manual_override INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS devices (
+                    ip TEXT PRIMARY KEY,
+                    alias TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'other',
+                    mac TEXT NOT NULL DEFAULT '',
+                    policy_override TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    config_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'warning',
+                    source_ip TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            # 向后兼容老数据库：为 node_profiles 补充解锁检测列
+            np_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(node_profiles)").fetchall()
+            }
+            for col_name, col_def in (
+                ("unlock_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("unlock_checked_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in np_cols:
+                    conn.execute("ALTER TABLE node_profiles ADD COLUMN {} {}".format(col_name, col_def))
             # 向后兼容老数据库：为 region_groups 补充多维筛选列
             existing_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(region_groups)").fetchall()
@@ -220,6 +258,7 @@ class SlipstreamDB:
 
         self.seed_default_routing_if_empty()
         self.seed_default_dns_if_empty()
+        self.seed_default_sentinel_if_empty()
 
     @staticmethod
     def default_dns_config():
@@ -281,6 +320,10 @@ class SlipstreamDB:
                 item["manual_override"] = bool(item["manual_override"])
                 if item["is_hosting"] is not None:
                     item["is_hosting"] = bool(item["is_hosting"])
+                try:
+                    item["unlock"] = json.loads(item.pop("unlock_json", "{}") or "{}")
+                except Exception:
+                    item["unlock"] = {}
                 out[item["node_key"]] = item
             return out
 
@@ -301,10 +344,15 @@ class SlipstreamDB:
                 "is_hosting": None,
                 "country": "",
                 "manual_override": 0,
+                "unlock_json": "{}",
+                "unlock_checked_at": "",
             }
-            for k in ("provider_slug", "node_name", "ip_type", "line_type", "exit_ip", "isp", "asn", "country"):
+            for k in ("provider_slug", "node_name", "ip_type", "line_type", "exit_ip", "isp", "asn", "country", "unlock_checked_at"):
                 if k in fields:
                     base[k] = str(fields[k] or "")
+            if "unlock" in fields and isinstance(fields["unlock"], dict):
+                base["unlock_json"] = json.dumps(fields["unlock"], ensure_ascii=False)
+                base["unlock_checked_at"] = now
             if "multiplier" in fields:
                 base["multiplier"] = float(fields["multiplier"]) if fields["multiplier"] not in (None, "") else None
             if "is_hosting" in fields:
@@ -316,8 +364,8 @@ class SlipstreamDB:
                 """
                 INSERT OR REPLACE INTO node_profiles
                 (node_key, provider_slug, node_name, ip_type, line_type, multiplier,
-                 exit_ip, isp, asn, is_hosting, country, manual_override, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 exit_ip, isp, asn, is_hosting, country, manual_override, unlock_json, unlock_checked_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     node_key,
@@ -332,6 +380,8 @@ class SlipstreamDB:
                     base["is_hosting"],
                     base["country"],
                     base["manual_override"],
+                    base.get("unlock_json", "{}"),
+                    base.get("unlock_checked_at", ""),
                     now,
                 ),
             )
@@ -340,7 +390,122 @@ class SlipstreamDB:
             res["manual_override"] = bool(res["manual_override"])
             if res["is_hosting"] is not None:
                 res["is_hosting"] = bool(res["is_hosting"])
+            try:
+                res["unlock"] = json.loads(res.pop("unlock_json", "{}") or "{}")
+            except Exception:
+                res["unlock"] = {}
             return res
+
+    # ---------- 局域网设备与设备级分流 ----------
+    def list_devices(self):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM devices ORDER BY last_seen_at DESC, ip ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_device(self, ip, alias="", category="other", mac="", policy_override=""):
+        now = self._now()
+        with self._connect() as conn:
+            existing = conn.execute("SELECT * FROM devices WHERE ip = ?", (ip,)).fetchone()
+            first_seen = existing["first_seen_at"] if existing else now
+            last_seen = existing["last_seen_at"] if existing else now
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO devices
+                (ip, alias, category, mac, policy_override, first_seen_at, last_seen_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ip, alias, category or "other", mac or "", policy_override or "", first_seen, last_seen, now),
+            )
+            row = conn.execute("SELECT * FROM devices WHERE ip = ?", (ip,)).fetchone()
+            return dict(row)
+
+    def delete_device(self, ip):
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM devices WHERE ip = ?", (ip,))
+            return cur.rowcount > 0
+
+    # ---------- 异常流量哨兵 ----------
+    @staticmethod
+    def default_sentinel_config():
+        return {
+            "enabled": True,
+            "notify_new_device": True,
+            "traffic_spike_mb": 500,
+            "adblock_burst_threshold": 50,
+        }
+
+    def seed_default_sentinel_if_empty(self):
+        now = self._now()
+        with self._connect() as conn:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM sentinel_config WHERE id = 1").fetchone()["cnt"] == 0:
+                conn.execute(
+                    "INSERT INTO sentinel_config (id, config_json, updated_at) VALUES (1, ?, ?)",
+                    (json.dumps(self.default_sentinel_config(), ensure_ascii=False), now),
+                )
+
+    def get_sentinel_config(self):
+        base = self.default_sentinel_config()
+        with self._connect() as conn:
+            row = conn.execute("SELECT config_json FROM sentinel_config WHERE id = 1").fetchone()
+            if row:
+                try:
+                    loaded = json.loads(row["config_json"])
+                    if isinstance(loaded, dict):
+                        base.update(loaded)
+                except Exception:
+                    pass
+        return base
+
+    def set_sentinel_config(self, cfg):
+        merged = self.default_sentinel_config()
+        if isinstance(cfg, dict):
+            merged.update(cfg)
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO sentinel_config (id, config_json, updated_at) VALUES (1, ?, ?)",
+                (json.dumps(merged, ensure_ascii=False), now),
+            )
+        return merged
+
+    def add_sentinel_event(self, event_type, severity, source_ip, title, detail):
+        now = self._now()
+        with self._connect() as conn:
+            # 1 小时内同类型同设备不重复刷屏
+            cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 3600))
+            dup = conn.execute(
+                "SELECT id FROM sentinel_events WHERE event_type = ? AND source_ip = ? AND created_at >= ? LIMIT 1",
+                (event_type, source_ip, cutoff),
+            ).fetchone()
+            if dup:
+                return False
+            conn.execute(
+                """
+                INSERT INTO sentinel_events (event_type, severity, source_ip, title, detail, acknowledged, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (event_type, severity, source_ip, title, detail, now),
+            )
+            conn.execute(
+                "DELETE FROM sentinel_events WHERE id NOT IN (SELECT id FROM sentinel_events ORDER BY id DESC LIMIT 100)"
+            )
+            return True
+
+    def list_sentinel_events(self, limit=50):
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sentinel_events ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["acknowledged"] = bool(item["acknowledged"])
+                out.append(item)
+            return out
+
+    def ack_all_sentinel_events(self):
+        with self._connect() as conn:
+            conn.execute("UPDATE sentinel_events SET acknowledged = 1 WHERE acknowledged = 0")
 
     @staticmethod
     def _classify_service_provider(host, rule_payload):
@@ -404,6 +569,10 @@ class SlipstreamDB:
             params.append(cutoff)
 
         with self._connect() as conn:
+            dev_map = {
+                row["ip"]: {"alias": row["alias"], "category": row["category"]}
+                for row in conn.execute("SELECT ip, alias, category FROM devices").fetchall()
+            }
             rows = conn.execute(
                 "SELECT source_ip, host, destination_ip, rule, rule_payload, chains_json, policy, upload, download, active FROM proxy_records {}".format(where),
                 params,
@@ -454,7 +623,8 @@ class SlipstreamDB:
             add_bucket(by_site, site, up, down, {"provider": prov, "policy": pol})
 
             dev = r["source_ip"] or "unknown"
-            add_bucket(by_device, dev, up, down)
+            dinfo = dev_map.get(dev) or {}
+            add_bucket(by_device, dev, up, down, {"alias": dinfo.get("alias", ""), "category": dinfo.get("category", "other")})
             if pol.upper() != "DIRECT":
                 by_device[dev]["proxy_bytes"] = by_device[dev].get("proxy_bytes", 0) + tot
 
@@ -773,6 +943,40 @@ class SlipstreamDB:
             else:
                 conn.execute("UPDATE proxy_records SET active = 0 WHERE active = 1")
 
+            # 自动发现局域网新设备并更新 last_seen_at
+            seen_ips = set()
+            for c in connections or []:
+                sip = str((c.get("metadata") or {}).get("sourceIP", "") or "").strip()
+                if sip and sip not in ("127.0.0.1", "::1") and not sip.startswith("198.18."):
+                    seen_ips.add(sip)
+            if seen_ips:
+                had_devices = conn.execute("SELECT COUNT(*) AS cnt FROM devices").fetchone()["cnt"] > 0
+                for sip in seen_ips:
+                    row_d = conn.execute("SELECT ip FROM devices WHERE ip = ?", (sip,)).fetchone()
+                    if row_d:
+                        conn.execute("UPDATE devices SET last_seen_at = ? WHERE ip = ?", (now, sip))
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO devices (ip, alias, category, mac, policy_override, first_seen_at, last_seen_at, updated_at)
+                            VALUES (?, '', 'other', '', '', ?, ?, ?)
+                            """,
+                            (sip, now, now, now),
+                        )
+                        if had_devices:
+                            conn.execute(
+                                """
+                                INSERT INTO sentinel_events (event_type, severity, source_ip, title, detail, acknowledged, created_at)
+                                VALUES ('new_device', 'info', ?, ?, ?, 0, ?)
+                                """,
+                                (
+                                    sip,
+                                    "发现新设备接入旁路由: {}".format(sip),
+                                    "设备 {} 首次经过 Slipstream 代理，可在「设备与守护」为其命名或设置独立分流策略。".format(sip),
+                                    now,
+                                ),
+                            )
+
             conn.execute(
                 """
                 DELETE FROM proxy_records
@@ -806,11 +1010,18 @@ class SlipstreamDB:
         params.append(int(limit))
 
         with self._connect() as conn:
+            dev_map = {
+                row["ip"]: {"alias": row["alias"], "category": row["category"]}
+                for row in conn.execute("SELECT ip, alias, category FROM devices").fetchall()
+            }
             rows = conn.execute(sql, params).fetchall()
             records = []
             for r in rows:
                 item = dict(r)
                 item["active"] = bool(item["active"])
+                dinfo = dev_map.get(item.get("source_ip", "")) or {}
+                item["device_alias"] = dinfo.get("alias", "")
+                item["device_category"] = dinfo.get("category", "other")
                 try:
                     item["chains"] = json.loads(item.pop("chains_json", "[]") or "[]")
                 except Exception:

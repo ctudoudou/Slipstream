@@ -700,8 +700,19 @@ assert len(analytics["sites"]) == 2 and len(analytics["devices"]) == 2
 attr_res = server.infer_node_attributes("🇺🇸 美国-双ISP静态住宅-IPLC 2x")
 assert attr_res["region"] == "🇺🇸 美国" and attr_res["ip_type"] == "residential" and attr_res["line_type"] == "iplc" and attr_res["multiplier"] == 2.0
 assert server.infer_node_attributes("Traffic Reset : 24 Days Left")["is_info_node"] is True
-prof = db.upsert_node_profile("sub_1::US-01", {"provider_slug": "sub_1", "node_name": "US-01", "ip_type": "residential", "isp": "Comcast", "is_hosting": False, "manual_override": True})
-assert prof["ip_type"] == "residential" and prof["manual_override"] is True
+prof = db.upsert_node_profile("sub_1::US-01", {"provider_slug": "sub_1", "node_name": "US-01", "ip_type": "residential", "isp": "Comcast", "is_hosting": False, "manual_override": True, "unlock": {"chatgpt": "yes", "claude": "yes", "netflix": "full", "youtube": "US"}})
+assert prof["ip_type"] == "residential" and prof["manual_override"] is True and prof["unlock"]["netflix"] == "full"
+
+# 测试局域网设备命名、设备级分流导出与异常流量哨兵
+dev = db.upsert_device("192.168.8.50", alias="客厅 Apple TV", category="tv", policy_override="🇸🇬 新加坡")
+assert dev["alias"] == "客厅 Apple TV"
+server.sync_devices_export(db)
+assert os.path.isfile(os.path.join("${WS_SETUP}", "runtime", "devices.json"))
+assert db.add_sentinel_event("traffic_spike", "warning", "192.168.8.50", "流量突发", "测试详情") is True
+assert db.add_sentinel_event("traffic_spike", "warning", "192.168.8.50", "流量突发", "1小时内去重") is False
+assert len(db.list_sentinel_events()) >= 1
+db.ack_all_sentinel_events()
+assert all(e["acknowledged"] for e in db.list_sentinel_events())
 
 db.clear_proxy_records()
 assert db.list_proxy_records()["stats"]["total"] == 0
@@ -761,6 +772,7 @@ assert_contains "$multi_cfg" 'cache-algorithm: arc' "DNS 优化启用 ARC 缓存
 assert_contains "$multi_cfg" '"nas.lan": 192.168.8.10' "内网 Hosts 静态解析正确渲染"
 assert_contains "$multi_cfg" '"+.nintendo.net"' "自定义 Fake-IP 排除白名单正确渲染"
 assert_contains "$multi_cfg" 'RULE-SET,adblock,REJECT-DROP' "去广告规则集正确注入"
+assert_contains "$multi_cfg" 'SRC-IP-CIDR,192.168.8.50/32,🇸🇬 新加坡' "设备级专属分流规则正确注入"
 assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual 组汇总全部启用机场"
 
 # 8.6 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）

@@ -115,7 +115,8 @@ load_dns_config() {
 
 apply_dns_and_adblock_postprocess() {
   local config_file="$1"
-  if [[ "$USE_DNS_JSON" -ne 1 ]]; then
+  local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
+  if [[ "$USE_DNS_JSON" -ne 1 && ! -f "$dev_file" ]]; then
     return 0
   fi
 
@@ -134,7 +135,7 @@ apply_dns_and_adblock_postprocess() {
       fi
     fi
 
-    if [[ "$line" == "dns:" ]]; then
+    if [[ "$line" == "dns:" && "$USE_DNS_JSON" -eq 1 ]]; then
       in_dns=1
       if [[ "${#DNS_HOSTS_DOMAINS[@]}" -gt 0 ]]; then
         printf 'hosts:\n' >> "$tmp_out"
@@ -203,8 +204,19 @@ EOF
       continue
     fi
 
-    if [[ "$line" == "  - DOMAIN,cp.cloudflare.com,Proxy" && "$DNS_ADBLOCK_ENABLED" == "true" ]]; then
-      printf '  - RULE-SET,adblock,%s\n' "${DNS_ADBLOCK_ACTION}" >> "$tmp_out"
+    if [[ "$line" == "  - DOMAIN,cp.cloudflare.com,Proxy" ]]; then
+      # 注入设备级分流策略（runtime/devices.json 中配置了 policy_override 的局域网设备）
+      local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
+      if [[ -f "$dev_file" ]]; then
+        local dip dpol
+        while IFS=$'\x1f' read -r dip dpol; do
+          [[ -n "$dip" && -n "$dpol" ]] || continue
+          printf '  - SRC-IP-CIDR,%s/32,%s\n' "$dip" "$dpol" >> "$tmp_out"
+        done < <(jq -r '.[]? | select((.policy_override // "") != "") | [.ip, .policy_override] | join("\u001f")' "$dev_file" 2>/dev/null || true)
+      fi
+      if [[ "$DNS_ADBLOCK_ENABLED" == "true" ]]; then
+        printf '  - RULE-SET,adblock,%s\n' "${DNS_ADBLOCK_ACTION}" >> "$tmp_out"
+      fi
       printf '%s\n' "$line" >> "$tmp_out"
       continue
     fi
@@ -297,7 +309,8 @@ load_dns_config() {
 
 apply_dns_and_adblock_postprocess() {
   local config_file="$1"
-  if [[ "$USE_DNS_JSON" -ne 1 ]]; then
+  local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
+  if [[ "$USE_DNS_JSON" -ne 1 && ! -f "$dev_file" ]]; then
     return 0
   fi
 
@@ -316,7 +329,7 @@ apply_dns_and_adblock_postprocess() {
       fi
     fi
 
-    if [[ "$line" == "dns:" ]]; then
+    if [[ "$line" == "dns:" && "$USE_DNS_JSON" -eq 1 ]]; then
       in_dns=1
       if [[ "${#DNS_HOSTS_DOMAINS[@]}" -gt 0 ]]; then
         printf 'hosts:\n' >> "$tmp_out"
@@ -385,8 +398,19 @@ EOF
       continue
     fi
 
-    if [[ "$line" == "  - DOMAIN,cp.cloudflare.com,Proxy" && "$DNS_ADBLOCK_ENABLED" == "true" ]]; then
-      printf '  - RULE-SET,adblock,%s\n' "${DNS_ADBLOCK_ACTION}" >> "$tmp_out"
+    if [[ "$line" == "  - DOMAIN,cp.cloudflare.com,Proxy" ]]; then
+      # 注入设备级分流策略（runtime/devices.json 中配置了 policy_override 的局域网设备）
+      local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
+      if [[ -f "$dev_file" ]]; then
+        local dip dpol
+        while IFS=$'\x1f' read -r dip dpol; do
+          [[ -n "$dip" && -n "$dpol" ]] || continue
+          printf '  - SRC-IP-CIDR,%s/32,%s\n' "$dip" "$dpol" >> "$tmp_out"
+        done < <(jq -r '.[]? | select((.policy_override // "") != "") | [.ip, .policy_override] | join("\u001f")' "$dev_file" 2>/dev/null || true)
+      fi
+      if [[ "$DNS_ADBLOCK_ENABLED" == "true" ]]; then
+        printf '  - RULE-SET,adblock,%s\n' "${DNS_ADBLOCK_ACTION}" >> "$tmp_out"
+      fi
       printf '%s\n' "$line" >> "$tmp_out"
       continue
     fi

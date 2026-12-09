@@ -28,6 +28,7 @@ import {
   FileProtectOutlined,
   GlobalOutlined,
   HistoryOutlined,
+  LaptopOutlined,
   LinkOutlined,
   LockOutlined,
   LogoutOutlined,
@@ -49,6 +50,7 @@ import OverviewPage from './components/OverviewPage';
 
 const AnalyticsPage = lazy(() => import('./components/AnalyticsPage'));
 const TrafficPage = lazy(() => import('./components/TrafficPage'));
+const DevicesPage = lazy(() => import('./components/DevicesPage'));
 const SubscriptionPage = lazy(() => import('./components/SubscriptionPage'));
 const RoutingPage = lazy(() => import('./components/RoutingPage'));
 const DnsPage = lazy(() => import('./components/DnsPage'));
@@ -63,6 +65,7 @@ const PAGE_TITLES = {
   overview: { title: '状态总览', desc: '容器健康、策略快捷切换、延迟拨测与操作审计' },
   analytics: { title: '流量分析', desc: '服务商归因统计（Google/Apple/AI 等）、Top 网站与设备流量透视' },
   traffic: { title: '代理记录', desc: '实时活跃连接与最近 500 条分流历史排查' },
+  devices: { title: '设备与守护', desc: '局域网设备命名与专属分流、异常流量哨兵与 Tailscale 远程回家' },
   sub: { title: '机场订阅', desc: '多机场 SQLite 管理、内容测速与一键应用' },
   routing: { title: '区域与分流', desc: '节点家宽/专线画像、多维地区策略组与业务服务分流' },
   dns: { title: 'DNS 与去广告', desc: 'ARC 缓存优化、加密 DoH/DoQ、内网 Hosts 与 .mrs 去广告' },
@@ -316,6 +319,7 @@ export default function App() {
                     { key: 'overview', icon: <DashboardOutlined />, label: '状态总览' },
                     { key: 'analytics', icon: <PieChartOutlined />, label: '流量分析' },
                     { key: 'traffic', icon: <SwapOutlined />, label: '代理记录' },
+                    { key: 'devices', icon: <LaptopOutlined />, label: '设备与守护' },
                   ],
                 },
                 {
@@ -485,6 +489,16 @@ export default function App() {
                     <TrafficPage
                       active={activeKey === 'traffic'}
                       onQuickAddRule={handleQuickAddRule}
+                      onUnauthorized={handleUnauthorized}
+                    />
+                  </div>
+                )}
+                {mountedKeys.devices && (
+                  <div style={{ display: activeKey === 'devices' ? 'block' : 'none' }}>
+                    <DevicesPage
+                      active={activeKey === 'devices'}
+                      onApplied={loadAll}
+                      onLog={handleLog}
                       onUnauthorized={handleUnauthorized}
                     />
                   </div>

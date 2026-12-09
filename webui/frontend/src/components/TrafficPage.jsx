@@ -153,9 +153,12 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
       title: '来源设备',
       dataIndex: 'source_ip',
       key: 'source_ip',
-      width: 128,
+      width: 145,
       render: (ip, rec) => (
         <div style={{ lineHeight: 1.35 }}>
+          {rec.device_alias && (
+            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>{rec.device_alias}</div>
+          )}
           <Tooltip title="点击按此设备 IP 筛选">
             <Tag
               color={ip === sourceIp ? 'blue' : 'cyan'}

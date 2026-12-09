@@ -130,10 +130,15 @@ export default function AnalyticsPage({ active, onUnauthorized }) {
 
   const deviceColumns = [
     {
-      title: '来源设备 IP',
+      title: '来源设备',
       dataIndex: 'name',
       key: 'name',
-      render: (ip) => <Tag color="cyan">{ip}</Tag>,
+      render: (ip, rec) => (
+        <Space size={6} wrap>
+          {rec.alias && <Text strong>{rec.alias}</Text>}
+          <Tag color="cyan" style={{ margin: 0 }}>{ip}</Tag>
+        </Space>
+      ),
     },
     { title: '连接数', dataIndex: 'count', key: 'count', width: 76, align: 'right' },
     {
