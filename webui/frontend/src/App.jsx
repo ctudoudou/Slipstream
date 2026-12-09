@@ -31,6 +31,9 @@ import {
   LinkOutlined,
   LockOutlined,
   LogoutOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
+  PieChartOutlined,
   SafetyOutlined,
   SwapOutlined,
 } from '@ant-design/icons';
@@ -44,6 +47,7 @@ import {
 } from './api';
 import OverviewPage from './components/OverviewPage';
 
+const AnalyticsPage = lazy(() => import('./components/AnalyticsPage'));
 const TrafficPage = lazy(() => import('./components/TrafficPage'));
 const SubscriptionPage = lazy(() => import('./components/SubscriptionPage'));
 const RoutingPage = lazy(() => import('./components/RoutingPage'));
@@ -57,9 +61,10 @@ const { Title, Text } = Typography;
 
 const PAGE_TITLES = {
   overview: { title: '状态总览', desc: '容器健康、策略快捷切换、延迟拨测与操作审计' },
+  analytics: { title: '流量分析', desc: '服务商归因统计（Google/Apple/AI 等）、Top 网站与设备流量透视' },
   traffic: { title: '代理记录', desc: '实时活跃连接与最近 500 条分流历史排查' },
   sub: { title: '机场订阅', desc: '多机场 SQLite 管理、内容测速与一键应用' },
-  routing: { title: '区域与分流', desc: '地区测速策略组与业务服务分流规则' },
+  routing: { title: '区域与分流', desc: '节点家宽/专线画像、多维地区策略组与业务服务分流' },
   dns: { title: 'DNS 与去广告', desc: 'ARC 缓存优化、加密 DoH/DoQ、内网 Hosts 与 .mrs 去广告' },
   rules: { title: '规则与预览', desc: '自定义例外规则可视化管理、体检修复与命中测试' },
   notify: { title: '告警与巡检', desc: '多渠道告警通知、自愈阈值与自动静默更新' },
@@ -76,6 +81,7 @@ function PageLoading() {
 
 export default function App() {
   const [dark, setDark] = useState(() => getThemeMode() === 'dark');
+  const [collapsed, setCollapsed] = useState(false);
   const [authed, setAuthed] = useState(false);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [secretInput, setSecretInput] = useState('');
@@ -203,6 +209,11 @@ export default function App() {
   const pageMeta = PAGE_TITLES[activeKey] || PAGE_TITLES.overview;
   const rulesDirty = draftCustomRules !== savedCustomRules;
 
+  const canvasBg = dark ? '#0b0f19' : '#f4f6f9';
+  const siderBg = dark ? '#111622' : '#ffffff';
+  const headerBg = dark ? 'rgba(17, 22, 34, 0.85)' : 'rgba(255, 255, 255, 0.86)';
+  const borderCol = dark ? '#1f2937' : '#e8ecf2';
+
   return (
     <ConfigProvider
       locale={zhCN}
@@ -211,11 +222,12 @@ export default function App() {
         token: {
           colorPrimary: '#1677ff',
           borderRadius: 10,
+          colorBgContainer: dark ? '#141a26' : '#ffffff',
         },
       }}
     >
       {checkingAuth ? (
-        <Layout style={{ minHeight: '100vh', alignItems: 'center', justifyContent: 'center' }}>
+        <Layout style={{ minHeight: '100vh', alignItems: 'center', justifyContent: 'center', background: canvasBg }}>
           <Spin size="large" tip="正在连接 Slipstream 管理控制台..." />
         </Layout>
       ) : !authed ? (
@@ -227,13 +239,13 @@ export default function App() {
             padding: 16,
             background: dark
               ? 'radial-gradient(circle at top, #172554 0%, #090d16 65%)'
-              : 'radial-gradient(circle at top, #eff6ff 0%, #f8fafc 70%)',
+              : 'radial-gradient(circle at top, #dbeafe 0%, #f4f6f9 70%)',
           }}
         >
           <Card className="slipstream-card-soft" style={{ width: '100%', maxWidth: 420 }}>
             <Space direction="vertical" size={18} style={{ width: '100%' }}>
               <div style={{ textAlign: 'center' }}>
-                <div className="slipstream-logo" style={{ width: 44, height: 44, fontSize: 22, margin: '0 auto 12px' }}>
+                <div className="slipstream-logo" style={{ width: 46, height: 46, fontSize: 22, margin: '0 auto 12px' }}>
                   S
                 </div>
                 <Title level={3} style={{ margin: '0 0 4px' }}>
@@ -256,41 +268,59 @@ export default function App() {
           </Card>
         </Layout>
       ) : (
-        <Layout style={{ minHeight: '100vh' }}>
+        <Layout style={{ minHeight: '100vh', background: canvasBg }}>
           <Sider
-            width={224}
+            className="slipstream-sider"
+            width={236}
+            collapsedWidth={68}
+            collapsible
+            collapsed={collapsed}
+            trigger={null}
             breakpoint="lg"
-            collapsedWidth="0"
+            onBreakpoint={(broken) => setCollapsed(broken)}
             theme={dark ? 'dark' : 'light'}
-            style={{ borderRight: `1px solid ${dark ? '#262626' : '#f0f0f0'}` }}
+            style={{
+              background: siderBg,
+              borderRight: `1px solid ${borderCol}`,
+            }}
           >
-            <div className="slipstream-brand">
+            <div
+              className="slipstream-brand"
+              style={{
+                justifyContent: collapsed ? 'center' : 'flex-start',
+                borderBottom: `1px solid ${borderCol}`,
+              }}
+            >
               <span className="slipstream-logo">S</span>
-              <div style={{ lineHeight: 1.2 }}>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>Slipstream</div>
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  v{status?.version || '-'} · SQLite
-                </Text>
-              </div>
+              {!collapsed && (
+                <div style={{ lineHeight: 1.2, overflow: 'hidden' }}>
+                  <div style={{ fontWeight: 700, fontSize: 15, letterSpacing: '-0.01em' }}>Slipstream</div>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    透明网关控制台
+                  </Text>
+                </div>
+              )}
             </div>
 
             <Menu
               mode="inline"
+              inlineCollapsed={collapsed}
               selectedKeys={[activeKey]}
               onClick={({ key }) => selectTab(key)}
-              style={{ borderRight: 0, paddingTop: 6 }}
+              style={{ borderRight: 0 }}
               items={[
                 {
                   type: 'group',
-                  label: '监控与排查',
+                  label: collapsed ? '' : '监控与分析',
                   children: [
                     { key: 'overview', icon: <DashboardOutlined />, label: '状态总览' },
+                    { key: 'analytics', icon: <PieChartOutlined />, label: '流量分析' },
                     { key: 'traffic', icon: <SwapOutlined />, label: '代理记录' },
                   ],
                 },
                 {
                   type: 'group',
-                  label: '网络与分流',
+                  label: collapsed ? '' : '网络与分流',
                   children: [
                     { key: 'sub', icon: <ApiOutlined />, label: '机场订阅' },
                     { key: 'routing', icon: <GlobalOutlined />, label: '区域与分流' },
@@ -304,7 +334,7 @@ export default function App() {
                 },
                 {
                   type: 'group',
-                  label: '系统运维',
+                  label: collapsed ? '' : '系统运维',
                   children: [
                     { key: 'notify', icon: <BellOutlined />, label: '告警与巡检' },
                     { key: 'backups', icon: <HistoryOutlined />, label: '备份与回滚' },
@@ -312,22 +342,43 @@ export default function App() {
                 },
               ]}
             />
+
+            {!collapsed && (
+              <div
+                className="slipstream-sider-footer"
+                style={{
+                  background: dark ? 'rgba(255,255,255,0.04)' : '#f8fafc',
+                  border: `1px solid ${borderCol}`,
+                }}
+              >
+                <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Badge status={coreRunning ? 'processing' : 'error'} text={coreRunning ? '核心运行中' : '核心离线'} />
+                    <Tag color="blue" style={{ margin: 0, fontSize: 11 }}>v{status?.version || '-'}</Tag>
+                  </div>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    机场 {status?.subscription_count ?? 0}/{status?.subscription_total ?? 0} · SQLite 存储
+                  </Text>
+                </Space>
+              </div>
+            )}
           </Sider>
 
-          <Layout>
+          <Layout style={{ background: canvasBg }}>
             <Header
+              className="slipstream-header"
               style={{
-                height: 60,
-                lineHeight: '60px',
-                padding: '0 22px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                background: dark ? '#141414' : '#ffffff',
-                borderBottom: `1px solid ${dark ? '#262626' : '#f0f0f0'}`,
+                background: headerBg,
+                borderBottom: `1px solid ${borderCol}`,
               }}
             >
               <Space size={12}>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+                  onClick={() => setCollapsed(!collapsed)}
+                />
                 <Text strong style={{ fontSize: 16 }}>{pageMeta.title}</Text>
                 <Text type="secondary" style={{ fontSize: 12 }} className="hide-sm">
                   {pageMeta.desc}
@@ -337,7 +388,7 @@ export default function App() {
               <Space size={10}>
                 <Tag color={coreRunning ? 'success' : 'error'} style={{ margin: 0 }}>
                   <Badge status={coreRunning ? 'processing' : 'error'} />{' '}
-                  {coreRunning ? `mihomo ${status?.mihomo_version || ''}` : '核心离线'}
+                  {coreRunning ? `mihomo ${status?.mihomo_version || ''}` : '离线'}
                 </Tag>
                 <Button
                   size="small"
@@ -373,12 +424,12 @@ export default function App() {
               </Space>
             </Header>
 
-            <Content style={{ padding: 20, maxWidth: 1440, width: '100%', margin: '0 auto' }}>
+            <Content style={{ padding: '20px 24px 36px', maxWidth: 1480, width: '100%', margin: '0 auto' }}>
               {status && !status.subscription_configured && (
                 <Alert
                   type="warning"
                   showIcon
-                  style={{ marginBottom: 16 }}
+                  style={{ marginBottom: 16, borderRadius: 10 }}
                   message="当前尚未配置启用的机场订阅，系统处于待配置直连模式"
                   action={
                     <Button size="small" type="primary" onClick={() => selectTab('sub')}>
@@ -392,7 +443,7 @@ export default function App() {
                 <Alert
                   type="info"
                   showIcon
-                  style={{ marginBottom: 16 }}
+                  style={{ marginBottom: 16, borderRadius: 10 }}
                   message={[
                     upd.slipstream_has_update
                       ? `Slipstream 发现新版本 ${upd.slipstream_latest}（当前 v${upd.slipstream_current}）`
@@ -424,6 +475,11 @@ export default function App() {
               </div>
 
               <Suspense fallback={<PageLoading />}>
+                {mountedKeys.analytics && (
+                  <div style={{ display: activeKey === 'analytics' ? 'block' : 'none' }}>
+                    <AnalyticsPage active={activeKey === 'analytics'} onUnauthorized={handleUnauthorized} />
+                  </div>
+                )}
                 {mountedKeys.traffic && (
                   <div style={{ display: activeKey === 'traffic' ? 'block' : 'none' }}>
                     <TrafficPage

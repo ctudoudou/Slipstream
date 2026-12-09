@@ -138,8 +138,36 @@ class SlipstreamDB:
                     config_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS node_profiles (
+                    node_key TEXT PRIMARY KEY,
+                    provider_slug TEXT NOT NULL DEFAULT '',
+                    node_name TEXT NOT NULL DEFAULT '',
+                    ip_type TEXT NOT NULL DEFAULT '',
+                    line_type TEXT NOT NULL DEFAULT '',
+                    multiplier REAL,
+                    exit_ip TEXT NOT NULL DEFAULT '',
+                    isp TEXT NOT NULL DEFAULT '',
+                    asn TEXT NOT NULL DEFAULT '',
+                    is_hosting INTEGER,
+                    country TEXT NOT NULL DEFAULT '',
+                    manual_override INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
+            # 向后兼容老数据库：为 region_groups 补充多维筛选列
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(region_groups)").fetchall()
+            }
+            for col_name, col_def in (
+                ("ip_type_filter", "TEXT NOT NULL DEFAULT 'any'"),
+                ("line_type_filter", "TEXT NOT NULL DEFAULT 'any'"),
+                ("max_multiplier", "REAL DEFAULT NULL"),
+                ("custom_exclude", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute("ALTER TABLE region_groups ADD COLUMN {} {}".format(col_name, col_def))
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -243,6 +271,222 @@ class SlipstreamDB:
                 (json.dumps(merged, ensure_ascii=False), now),
             )
         return merged
+
+    def list_node_profiles(self):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM node_profiles").fetchall()
+            out = {}
+            for r in rows:
+                item = dict(r)
+                item["manual_override"] = bool(item["manual_override"])
+                if item["is_hosting"] is not None:
+                    item["is_hosting"] = bool(item["is_hosting"])
+                out[item["node_key"]] = item
+            return out
+
+    def upsert_node_profile(self, node_key, fields):
+        now = self._now()
+        with self._connect() as conn:
+            existing = conn.execute("SELECT * FROM node_profiles WHERE node_key = ?", (node_key,)).fetchone()
+            base = dict(existing) if existing else {
+                "node_key": node_key,
+                "provider_slug": "",
+                "node_name": "",
+                "ip_type": "",
+                "line_type": "",
+                "multiplier": None,
+                "exit_ip": "",
+                "isp": "",
+                "asn": "",
+                "is_hosting": None,
+                "country": "",
+                "manual_override": 0,
+            }
+            for k in ("provider_slug", "node_name", "ip_type", "line_type", "exit_ip", "isp", "asn", "country"):
+                if k in fields:
+                    base[k] = str(fields[k] or "")
+            if "multiplier" in fields:
+                base["multiplier"] = float(fields["multiplier"]) if fields["multiplier"] not in (None, "") else None
+            if "is_hosting" in fields:
+                base["is_hosting"] = (1 if fields["is_hosting"] else 0) if fields["is_hosting"] is not None else None
+            if "manual_override" in fields:
+                base["manual_override"] = 1 if fields["manual_override"] else 0
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO node_profiles
+                (node_key, provider_slug, node_name, ip_type, line_type, multiplier,
+                 exit_ip, isp, asn, is_hosting, country, manual_override, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    node_key,
+                    base["provider_slug"],
+                    base["node_name"],
+                    base["ip_type"],
+                    base["line_type"],
+                    base["multiplier"],
+                    base["exit_ip"],
+                    base["isp"],
+                    base["asn"],
+                    base["is_hosting"],
+                    base["country"],
+                    base["manual_override"],
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM node_profiles WHERE node_key = ?", (node_key,)).fetchone()
+            res = dict(row)
+            res["manual_override"] = bool(res["manual_override"])
+            if res["is_hosting"] is not None:
+                res["is_hosting"] = bool(res["is_hosting"])
+            return res
+
+    @staticmethod
+    def _classify_service_provider(host, rule_payload):
+        h = (host or "").lower()
+        rp = (rule_payload or "").lower()
+        if any(k in h for k in ("googlevideo.com", "youtube.com", "ytimg.com", "youtu.be")) or "youtube" in rp:
+            return "YouTube"
+        if any(k in h for k in ("openai.com", "chatgpt.com", "anthropic.com", "claude.ai", "oaiusercontent.com", "perplexity.ai", "gemini.google.com")) or rp in ("ai", "svc-ai"):
+            return "AI 服务 (OpenAI/Claude)"
+        if any(k in h for k in ("google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "gvt1.com", "gvt2.com", "ggpht.com", "android.com")) or "google" in rp:
+            return "Google"
+        if any(k in h for k in ("apple.com", "icloud.com", "mzstatic.com", "cdn-apple.com", "aaplimg.com")) or "apple" in rp:
+            return "Apple"
+        if any(k in h for k in ("github.com", "githubusercontent.com", "githubassets.com", "ghcr.io")) or "github" in rp:
+            return "GitHub"
+        if any(k in h for k in ("telegram.org", "t.me", "telesco.pe")) or "telegram" in rp:
+            return "Telegram"
+        if any(k in h for k in ("netflix.com", "nflxvideo.net", "nflxso.net", "nflxext.com")) or "netflix" in rp:
+            return "Netflix"
+        if any(k in h for k in ("microsoft.com", "msn.com", "office.com", "live.com", "windows.com", "azure.com", "bing.com", "msedge.net")):
+            return "Microsoft"
+        if any(k in h for k in ("qq.com", "wechat.com", "weixin.qq.com", "tencent.com", "qpic.cn", "myqcloud.com")):
+            return "腾讯 / 微信"
+        if any(k in h for k in ("bilibili.com", "bilivideo.com", "hdslb.com", "biliapi.net")):
+            return "Bilibili"
+        if any(k in h for k in ("douyin.com", "bytedance.com", "byteimg.com", "toutiao.com", "tiktok.com", "snssdk.com")):
+            return "字节跳动 / 抖音"
+        if any(k in h for k in ("aliyun.com", "alicdn.com", "taobao.com", "tmall.com", "alipay.com", "alibaba.com")):
+            return "阿里 / 淘宝"
+        if any(k in h for k in ("cloudflare.com", "cloudflareinsights.com", "cf-ipfs.com")):
+            return "Cloudflare"
+        if any(k in h for k in ("amazonaws.com", "cloudfront.net", "amazon.com")):
+            return "Amazon / AWS"
+        if any(k in h for k in ("twitter.com", "x.com", "twimg.com")):
+            return "X (Twitter)"
+        if any(k in h for k in ("spotify.com", "scdn.co")):
+            return "Spotify"
+        if not h:
+            return "直连 IP / 无域名"
+        return "其他网站"
+
+    @staticmethod
+    def _extract_root_site(host, dest_ip):
+        if not host:
+            return dest_ip or "-"
+        parts = host.lower().strip(".").split(".")
+        if len(parts) <= 2:
+            return host.lower()
+        # 处理常见二级公共后缀（如 .co.jp / .com.cn）
+        if parts[-2] in ("com", "co", "net", "org", "gov", "edu") and len(parts[-1]) == 2 and len(parts) >= 3:
+            return ".".join(parts[-3:])
+        return ".".join(parts[-2:])
+
+    def get_traffic_analytics(self, hours=0):
+        """基于 SQLite proxy_records 聚合流量统计：服务商分布、Top 网站、设备排行、策略与节点负载。"""
+        where = ""
+        params = []
+        if hours and int(hours) > 0:
+            cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - int(hours) * 3600))
+            where = "WHERE last_seen_at >= ?"
+            params.append(cutoff)
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT source_ip, host, destination_ip, rule, rule_payload, chains_json, policy, upload, download, active FROM proxy_records {}".format(where),
+                params,
+            ).fetchall()
+
+        total_up = 0
+        total_down = 0
+        direct_bytes = 0
+        proxy_bytes = 0
+        active_count = 0
+
+        by_provider = {}
+        by_site = {}
+        by_device = {}
+        by_policy = {}
+        by_node = {}
+
+        def add_bucket(store, key, up, down, extra=None):
+            if key not in store:
+                store[key] = {"name": key, "upload": 0, "download": 0, "total": 0, "count": 0}
+                if extra:
+                    store[key].update(extra)
+            b = store[key]
+            b["upload"] += up
+            b["download"] += down
+            b["total"] += up + down
+            b["count"] += 1
+
+        for r in rows:
+            up = int(r["upload"] or 0)
+            down = int(r["download"] or 0)
+            tot = up + down
+            total_up += up
+            total_down += down
+            if r["active"]:
+                active_count += 1
+
+            pol = r["policy"] or "DIRECT"
+            if pol.upper() == "DIRECT":
+                direct_bytes += tot
+            else:
+                proxy_bytes += tot
+
+            prov = self._classify_service_provider(r["host"], r["rule_payload"])
+            add_bucket(by_provider, prov, up, down)
+
+            site = self._extract_root_site(r["host"], r["destination_ip"])
+            add_bucket(by_site, site, up, down, {"provider": prov, "policy": pol})
+
+            dev = r["source_ip"] or "unknown"
+            add_bucket(by_device, dev, up, down)
+            if pol.upper() != "DIRECT":
+                by_device[dev]["proxy_bytes"] = by_device[dev].get("proxy_bytes", 0) + tot
+
+            add_bucket(by_policy, pol, up, down)
+
+            try:
+                chains = json.loads(r["chains_json"] or "[]")
+            except Exception:
+                chains = []
+            node_name = chains[0] if chains else pol
+            add_bucket(by_node, node_name, up, down, {"policy": pol})
+
+        def top_list(store, limit=15):
+            return sorted(store.values(), key=lambda x: x["total"], reverse=True)[:limit]
+
+        return {
+            "summary": {
+                "total_upload": total_up,
+                "total_download": total_down,
+                "total_bytes": total_up + total_down,
+                "direct_bytes": direct_bytes,
+                "proxy_bytes": proxy_bytes,
+                "connection_count": len(rows),
+                "active_count": active_count,
+                "device_count": len(by_device),
+            },
+            "providers": top_list(by_provider, 15),
+            "sites": top_list(by_site, 20),
+            "devices": top_list(by_device, 20),
+            "policies": top_list(by_policy, 15),
+            "nodes": top_list(by_node, 15),
+        }
 
     def seed_default_routing_if_empty(self, force=False):
         """预置业内成熟（ACL4SSR / MetaCubeX）的区域转发组与业务服务分流规则。"""
@@ -612,14 +856,29 @@ class SlipstreamDB:
                 out.append(item)
             return out
 
-    def create_region_group(self, name, strategy="url-test", filter_regex="", providers=None, tolerance=50, interval_sec=300, enabled=True, priority=100):
+    def create_region_group(
+        self,
+        name,
+        strategy="url-test",
+        filter_regex="",
+        providers=None,
+        tolerance=50,
+        interval_sec=300,
+        enabled=True,
+        priority=100,
+        ip_type_filter="any",
+        line_type_filter="any",
+        max_multiplier=None,
+        custom_exclude="",
+    ):
         now = self._now()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO region_groups
-                (name, strategy, filter_regex, providers_json, tolerance, interval_sec, enabled, priority, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (name, strategy, filter_regex, providers_json, tolerance, interval_sec, enabled, priority,
+                 ip_type_filter, line_type_filter, max_multiplier, custom_exclude, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -630,6 +889,10 @@ class SlipstreamDB:
                     int(interval_sec),
                     1 if enabled else 0,
                     int(priority),
+                    ip_type_filter or "any",
+                    line_type_filter or "any",
+                    float(max_multiplier) if max_multiplier not in (None, "") else None,
+                    custom_exclude or "",
                     now,
                 ),
             )
@@ -660,6 +923,10 @@ class SlipstreamDB:
             "interval_sec": "interval_sec",
             "enabled": "enabled",
             "priority": "priority",
+            "ip_type_filter": "ip_type_filter",
+            "line_type_filter": "line_type_filter",
+            "max_multiplier": "max_multiplier",
+            "custom_exclude": "custom_exclude",
         }
         for k, col in mapping.items():
             if k in fields:
@@ -668,6 +935,8 @@ class SlipstreamDB:
                     v = 1 if v else 0
                 elif k in ("tolerance", "interval_sec", "priority"):
                     v = int(v)
+                elif k == "max_multiplier":
+                    v = float(v) if v not in (None, "") else None
                 sets.append("{} = ?".format(col))
                 params.append(v)
         if "providers" in fields:

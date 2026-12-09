@@ -688,6 +688,21 @@ db.sync_connections([
 ])
 pr_active = db.list_proxy_records(active_only=True)
 assert len(pr_active["records"]) == 1 and pr_active["records"][0]["download"] == 4096
+
+# 测试流量分析聚合（服务商归因、Top 网站、设备与节点统计）
+analytics = db.get_traffic_analytics(hours=24)
+assert analytics["summary"]["connection_count"] == 2
+prov_names = [p["name"] for p in analytics["providers"]]
+assert "GitHub" in prov_names and "腾讯 / 微信" in prov_names, f"unexpected providers: {prov_names}"
+assert len(analytics["sites"]) == 2 and len(analytics["devices"]) == 2
+
+# 测试节点画像智能解析（家宽/专线/倍率/英文公告节点）与 SQLite 持久化
+attr_res = server.infer_node_attributes("🇺🇸 美国-双ISP静态住宅-IPLC 2x")
+assert attr_res["region"] == "🇺🇸 美国" and attr_res["ip_type"] == "residential" and attr_res["line_type"] == "iplc" and attr_res["multiplier"] == 2.0
+assert server.infer_node_attributes("Traffic Reset : 24 Days Left")["is_info_node"] is True
+prof = db.upsert_node_profile("sub_1::US-01", {"provider_slug": "sub_1", "node_name": "US-01", "ip_type": "residential", "isp": "Comcast", "is_hosting": False, "manual_override": True})
+assert prof["ip_type"] == "residential" and prof["manual_override"] is True
+
 db.clear_proxy_records()
 assert db.list_proxy_records()["stats"]["total"] == 0
 

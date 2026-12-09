@@ -222,6 +222,9 @@ ROUTING_REGION_FILTERS=()
 ROUTING_REGION_PROVIDERS=()
 ROUTING_REGION_TOLERANCES=()
 ROUTING_REGION_INTERVALS=()
+ROUTING_REGION_IP_FILTERS=()
+ROUTING_REGION_LINE_FILTERS=()
+ROUTING_REGION_CUSTOM_EXCLUDES=()
 ROUTING_SVC_SLUGS=()
 ROUTING_SVC_NAMES=()
 ROUTING_SVC_RULESET_PATHS=()
@@ -405,14 +408,17 @@ USE_ROUTING_JSON=0
   ROUTING_REGION_PROVIDERS=()
   ROUTING_REGION_TOLERANCES=()
   ROUTING_REGION_INTERVALS=()
+  ROUTING_REGION_IP_FILTERS=()
+  ROUTING_REGION_LINE_FILTERS=()
+  ROUTING_REGION_CUSTOM_EXCLUDES=()
   ROUTING_SVC_SLUGS=()
   ROUTING_SVC_NAMES=()
   ROUTING_SVC_RULESET_PATHS=()
   ROUTING_SVC_IP_PATHS=()
   ROUTING_SVC_TARGETS=()
 
-  local rname rstrat rfilter rprovs rtol rint
-  while IFS=$'\x1f' read -r rname rstrat rfilter rprovs rtol rint; do
+  local rname rstrat rfilter rprovs rtol rint ripf rlinef rexcl
+  while IFS=$'\x1f' read -r rname rstrat rfilter rprovs rtol rint ripf rlinef rexcl; do
     [[ -n "$rname" ]] || continue
     ROUTING_REGION_NAMES+=("$rname")
     ROUTING_REGION_STRATEGIES+=("${rstrat:-url-test}")
@@ -420,7 +426,10 @@ USE_ROUTING_JSON=0
     ROUTING_REGION_PROVIDERS+=("$rprovs")
     ROUTING_REGION_TOLERANCES+=("${rtol:-50}")
     ROUTING_REGION_INTERVALS+=("${rint:-300}")
-  done < <(jq -r '.regions[]? | select(.enabled == true) | [.name, (.strategy // "url-test"), (.filter_regex // ""), ((.providers // []) | join(",")), ((.tolerance // 50) | tostring), ((.interval_sec // 300) | tostring)] | join("\u001f")' "$routing_file" 2>/dev/null || true)
+    ROUTING_REGION_IP_FILTERS+=("${ripf:-any}")
+    ROUTING_REGION_LINE_FILTERS+=("${rlinef:-any}")
+    ROUTING_REGION_CUSTOM_EXCLUDES+=("$rexcl")
+  done < <(jq -r '.regions[]? | select(.enabled == true) | [.name, (.strategy // "url-test"), (.filter_regex // ""), ((.providers // []) | join(",")), ((.tolerance // 50) | tostring), ((.interval_sec // 300) | tostring), (.ip_type_filter // "any"), (.line_type_filter // "any"), (.custom_exclude // "")] | join("\u001f")' "$routing_file" 2>/dev/null || true)
 
   local sslug sname srpath sipath starget
   while IFS=$'\x1f' read -r sslug sname srpath sipath starget; do
@@ -677,14 +686,44 @@ EOF
               fi
               [[ -z "$reg_uses" ]] && reg_uses="${uses_csv}"
               local r_strat="${ROUTING_REGION_STRATEGIES[$r_idx]}"
+              local base_excl='(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
+              if [[ -n "${ROUTING_REGION_CUSTOM_EXCLUDES[$r_idx]}" ]]; then
+                base_excl="${base_excl}|(${ROUTING_REGION_CUSTOM_EXCLUDES[$r_idx]})"
+              fi
+              local escaped_excl="${base_excl//\'/\'\'}"
               cat >> "$tmp_multi" <<EOF
   - name: "${ROUTING_REGION_NAMES[$r_idx]}"
     type: ${r_strat}
     use: [${reg_uses}]
-    exclude-filter: '(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)'
+    exclude-filter: '${escaped_excl}'
 EOF
-              if [[ -n "${ROUTING_REGION_FILTERS[$r_idx]}" ]]; then
-                local escaped_filter="${ROUTING_REGION_FILTERS[$r_idx]//\'/\'\'}"
+              local combined_filter="${ROUTING_REGION_FILTERS[$r_idx]}"
+              local rip_f="${ROUTING_REGION_IP_FILTERS[$r_idx]}"
+              local rline_f="${ROUTING_REGION_LINE_FILTERS[$r_idx]}"
+              local extra_cond=""
+              if [[ "$rip_f" == "residential" ]]; then
+                extra_cond='(家宽|住宅|ISP|Residential|Hinet|HKT|HKBN|Comcast|AT&T|Verizon|双ISP|静态住宅)'
+              elif [[ "$rip_f" == "native_or_residential" ]]; then
+                extra_cond='(家宽|住宅|ISP|Residential|原生|Native|解锁|流媒体|Hinet|HKT|双ISP)'
+              fi
+              if [[ "$rline_f" == "iplc" ]]; then
+                local line_pat='(IPLC|IEPL|GIA|CN2|专线)'
+                if [[ -n "$extra_cond" ]]; then
+                  extra_cond="(${extra_cond}.*${line_pat}|${line_pat}.*${extra_cond})"
+                else
+                  extra_cond="${line_pat}"
+                fi
+              fi
+              if [[ -n "$extra_cond" ]]; then
+                if [[ -n "$combined_filter" ]]; then
+                  # 使用 Go RE2 兼容的组合方式：mihomo 支持多段匹配，用非捕获正则组合
+                  combined_filter="(?i)(${combined_filter#\(\?i\)}).*${extra_cond}|${extra_cond}.*(${combined_filter#\(\?i\)})"
+                else
+                  combined_filter="(?i)${extra_cond}"
+                fi
+              fi
+              if [[ -n "$combined_filter" ]]; then
+                local escaped_filter="${combined_filter//\'/\'\'}"
                 printf "    filter: '%s'\n" "$escaped_filter" >> "$tmp_multi"
               fi
               case "$r_strat" in

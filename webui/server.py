@@ -143,6 +143,178 @@ def test_local_dns_query(domain):
         return {"ok": False, "domain": dom, "answers": [], "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
 
 
+def infer_node_attributes(node_name):
+    """基于节点名称智能识别地区、IP 属性（家宽/原生/机房）、线路等级（专线/中转/直连）与倍率。"""
+    n = str(node_name or "")
+    region = "其他"
+    region_rules = (
+        ("🇭🇰 香港", r"(?i)(港|HK|Hong\s?Kong|🇭🇰)"),
+        ("🇯🇵 日本", r"(?i)(日|JP|Japan|东京|大阪|Tokyo|Osaka|🇯🇵)"),
+        ("🇸🇬 新加坡", r"(?i)(新|SG|Singapore|狮城|🇸🇬)"),
+        ("🇺🇸 美国", r"(?i)(美|US|United\s?States|America|洛杉矶|硅谷|圣何塞|纽约|🇺🇸)"),
+        ("🇹🇼 台湾", r"(?i)(台|TW|Taiwan|台北|新北|🇹🇼)"),
+        ("🇰🇷 韩国", r"(?i)(韩|KR|Korea|首尔|🇰🇷)"),
+        ("🇪🇺 欧洲", r"(?i)(英|UK|德|DE|法|FR|荷|NL|欧洲|Europe|London|Frankfurt|🇬🇧|🇩🇪|🇫🇷|🇳🇱)"),
+    )
+    for label, pat in region_rules:
+        if re.search(pat, n):
+            region = label
+            break
+
+    ip_type = "datacenter"
+    if re.search(r"(?i)(家宽|住宅|ISP|Residential|Hinet|HKT|HKBN|Comcast|AT&T|Verizon|双ISP|静态住宅)", n):
+        ip_type = "residential"
+    elif re.search(r"(?i)(原生|Native|解锁|流媒体|NF|Disney|GPT|AI专用)", n):
+        ip_type = "native"
+
+    line_type = "standard"
+    if re.search(r"(?i)(IPLC|IEPL|GIA|CN2|专线|内网专线|京德|沪日|深港|沪美)", n):
+        line_type = "iplc"
+    elif re.search(r"(?i)(BGP|中转|Relay|隧道|优化)", n):
+        line_type = "relay"
+    elif re.search(r"(?i)(直连|Direct)", n):
+        line_type = "direct"
+
+    multiplier = 1.0
+    m_mul = re.search(r"(?i)(?:^|[\s\[\(\|_-])(\d+(?:\.\d+)?)\s*[xX×倍]", n)
+    if m_mul:
+        try:
+            multiplier = float(m_mul.group(1))
+        except ValueError:
+            multiplier = 1.0
+
+    is_info_node = bool(
+        re.search(r"(?i)(剩余|流量|过期|到期|官网|重置|通知|群组|Traffic|Reset|Expire|Days\s?Left|Remaining|Website|Channel)", n)
+    )
+    return {
+        "region": region,
+        "ip_type": ip_type,
+        "line_type": line_type,
+        "multiplier": multiplier,
+        "is_info_node": is_info_node,
+    }
+
+
+def get_enriched_nodes(db):
+    """聚合 mihomo provider 实时节点、延迟、所属机场与 SQLite 节点画像。"""
+    env_data = read_env_dict()
+    api_port = env_data.get("API_PORT", "9090")
+    api_secret = env_data.get("API_SECRET", "")
+    subs = {s["slug"]: s["name"] for s in db.list_subscriptions()}
+    profiles = db.list_node_profiles()
+
+    resp = fetch_clash_json(api_port, api_secret, "/providers/proxies") or {}
+    providers_map = resp.get("providers") or {}
+
+    nodes = []
+    for prov_slug, prov_info in providers_map.items():
+        if not isinstance(prov_info, dict) or prov_info.get("vehicleType") == "Compatible":
+            continue
+        airport_name = subs.get(prov_slug, prov_slug)
+        for p in prov_info.get("proxies") or []:
+            n_name = str(p.get("name", "")).strip()
+            if not n_name:
+                continue
+            inferred = infer_node_attributes(n_name)
+            if inferred["is_info_node"]:
+                continue
+            node_key = "{}::{}".format(prov_slug, n_name)
+            prof = profiles.get(node_key) or {}
+            history = p.get("history") or []
+            delay = int(history[-1].get("delay", 0) or 0) if history else 0
+
+            ip_type = prof.get("ip_type") or inferred["ip_type"]
+            if not prof.get("manual_override") and prof.get("is_hosting") is not None:
+                ip_type = "datacenter" if prof["is_hosting"] else "residential"
+
+            nodes.append(
+                {
+                    "node_key": node_key,
+                    "provider_slug": prov_slug,
+                    "airport_name": airport_name,
+                    "name": n_name,
+                    "protocol": str(p.get("type", "")).lower(),
+                    "region": inferred["region"],
+                    "ip_type": ip_type,
+                    "line_type": prof.get("line_type") or inferred["line_type"],
+                    "multiplier": prof.get("multiplier") if prof.get("multiplier") is not None else inferred["multiplier"],
+                    "delay": delay,
+                    "alive": bool(p.get("alive", delay > 0)),
+                    "exit_ip": prof.get("exit_ip", ""),
+                    "isp": prof.get("isp", ""),
+                    "asn": prof.get("asn", ""),
+                    "is_hosting": prof.get("is_hosting"),
+                    "country": prof.get("country", ""),
+                    "manual_override": bool(prof.get("manual_override", False)),
+                }
+            )
+
+    nodes.sort(key=lambda x: (x["provider_slug"], 0 if x["delay"] > 0 else 1, x["delay"] or 99999, x["name"]))
+    return nodes
+
+
+def probe_node_ip_quality(db, provider_slug, node_name):
+    """临时将 Manual 组指向目标节点，通过 ip-api.com 探测真实出口 IP、ISP 与家宽/机房标记，完成后恢复原选路。"""
+    env_data = read_env_dict()
+    api_port = env_data.get("API_PORT", "9090")
+    api_secret = env_data.get("API_SECRET", "")
+    mixed_port = env_data.get("MIXED_PORT", "7890")
+
+    proxy_before = fetch_clash_json(api_port, api_secret, "/proxies/Proxy") or {}
+    manual_before = fetch_clash_json(api_port, api_secret, "/proxies/Manual") or {}
+    prev_proxy = proxy_before.get("now")
+    prev_manual = manual_before.get("now")
+
+    t0 = time.monotonic()
+    try:
+        fetch_clash_json(api_port, api_secret, "/proxies/Manual", method="PUT", body_obj={"name": node_name})
+        fetch_clash_json(api_port, api_secret, "/proxies/Proxy", method="PUT", body_obj={"name": "Manual"})
+
+        cmd = [
+            "curl",
+            "-fsSL",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "10",
+            "-x",
+            "http://127.0.0.1:{}".format(mixed_port),
+            "http://ip-api.com/json/?fields=status,message,country,isp,org,as,hosting,proxy,query",
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=12)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if proc.returncode != 0:
+            return {"ok": False, "elapsed_ms": elapsed_ms, "error": "经节点探测 IP 失败，请确认节点在线"}
+        data = json.loads(proc.stdout or "{}")
+        if data.get("status") != "success":
+            return {"ok": False, "elapsed_ms": elapsed_ms, "error": data.get("message", "IP 探测返回异常")}
+
+        is_hosting = bool(data.get("hosting"))
+        ip_type = "datacenter" if is_hosting else "residential"
+        node_key = "{}::{}".format(provider_slug, node_name)
+        profile = db.upsert_node_profile(
+            node_key,
+            {
+                "provider_slug": provider_slug,
+                "node_name": node_name,
+                "ip_type": ip_type,
+                "exit_ip": data.get("query", ""),
+                "isp": data.get("isp") or data.get("org") or "",
+                "asn": data.get("as", ""),
+                "is_hosting": is_hosting,
+                "country": data.get("country", ""),
+            },
+        )
+        return {"ok": True, "elapsed_ms": elapsed_ms, "profile": profile, "raw": data}
+    except Exception as exc:
+        return {"ok": False, "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
+    finally:
+        if prev_manual:
+            fetch_clash_json(api_port, api_secret, "/proxies/Manual", method="PUT", body_obj={"name": prev_manual})
+        if prev_proxy:
+            fetch_clash_json(api_port, api_secret, "/proxies/Proxy", method="PUT", body_obj={"name": prev_proxy})
+
+
 def sync_routing_export(db):
     """将 SQLite 中的区域转发组与服务分流规则原子导出到 runtime/routing.json。"""
     payload = {
@@ -1331,6 +1503,23 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"dns": db.get_dns_config()})
             return
 
+        if path == "/api/nodes":
+            db = get_db()
+            nodes = get_enriched_nodes(db)
+            self._send_json(200, {"nodes": nodes, "total": len(nodes)})
+            return
+
+        if path == "/api/analytics":
+            poll_mihomo_connections_once()
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                hours = max(0, int(qs.get("hours", ["24"])[0]))
+            except ValueError:
+                hours = 24
+            db = get_db()
+            self._send_json(200, db.get_traffic_analytics(hours=hours))
+            return
+
         if path == "/api/proxy-records":
             poll_mihomo_connections_once()
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1419,12 +1608,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "；".join(errors)})
                 return
             fields = {}
-            for k in ("name", "strategy", "filter_regex"):
+            for k in ("name", "strategy", "filter_regex", "ip_type_filter", "line_type_filter", "custom_exclude"):
                 if k in body:
                     fields[k] = str(body[k]).strip()
             for k in ("tolerance", "interval_sec", "priority"):
                 if k in body:
                     fields[k] = int(body[k])
+            if "max_multiplier" in body:
+                fields["max_multiplier"] = body["max_multiplier"]
             if "enabled" in body:
                 fields["enabled"] = bool(body["enabled"])
             if "providers" in body and isinstance(body["providers"], list):
@@ -1506,6 +1697,25 @@ class AdminHandler(BaseHTTPRequestHandler):
                 200 if rc == 0 else 500,
                 {"ok": rc == 0, "saved": True, "dns": saved, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
             )
+            return
+
+        if path == "/api/nodes/profile":
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            node_key = str(body.get("node_key", "")).strip()
+            if not node_key:
+                self._send_json(400, {"error": "node_key 不能为空"})
+                return
+            db = get_db()
+            fields = {"manual_override": True}
+            for k in ("provider_slug", "node_name", "ip_type", "line_type", "multiplier"):
+                if k in body:
+                    fields[k] = body[k]
+            saved = db.upsert_node_profile(node_key, fields)
+            self._send_json(200, {"ok": True, "profile": saved})
             return
 
         if path == "/api/config":
@@ -1629,6 +1839,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                     interval_sec=int(body.get("interval_sec", 300)),
                     enabled=bool(body.get("enabled", True)),
                     priority=int(body.get("priority", 100)),
+                    ip_type_filter=str(body.get("ip_type_filter", "any")).strip() or "any",
+                    line_type_filter=str(body.get("line_type_filter", "any")).strip() or "any",
+                    max_multiplier=body.get("max_multiplier"),
+                    custom_exclude=str(body.get("custom_exclude", "")).strip(),
                 )
             except Exception as exc:
                 self._send_json(400, {"error": "创建失败（可能名称已存在）: {}".format(exc)})
@@ -1668,6 +1882,32 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/api/dns/test":
             domain = str(body.get("domain", "")).strip()
             result = test_local_dns_query(domain)
+            self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if path == "/api/nodes/healthcheck":
+            env_data = read_env_dict()
+            api_port = env_data.get("API_PORT", "9090")
+            api_secret = env_data.get("API_SECRET", "")
+            resp = fetch_clash_json(api_port, api_secret, "/providers/proxies") or {}
+            providers_map = resp.get("providers") or {}
+            checked = []
+            for slug, info in providers_map.items():
+                if isinstance(info, dict) and info.get("vehicleType") != "Compatible":
+                    fetch_clash_json(api_port, api_secret, "/providers/proxies/{}/healthcheck".format(urllib.parse.quote(slug, safe="")), timeout=12)
+                    checked.append(slug)
+            db = get_db()
+            self._send_json(200, {"ok": True, "checked": checked, "nodes": get_enriched_nodes(db)})
+            return
+
+        if path == "/api/nodes/probe-ip":
+            provider_slug = str(body.get("provider_slug", "")).strip()
+            node_name = str(body.get("node_name", "")).strip()
+            if not provider_slug or not node_name:
+                self._send_json(400, {"error": "provider_slug 与 node_name 不能为空"})
+                return
+            db = get_db()
+            result = probe_node_ip_quality(db, provider_slug, node_name)
             self._send_json(200 if result.get("ok") else 422, result)
             return
 
