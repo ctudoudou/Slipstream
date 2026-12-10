@@ -37,6 +37,7 @@ import {
   PieChartOutlined,
   SafetyOutlined,
   SwapOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import {
   apiRequest,
@@ -53,6 +54,7 @@ const TrafficPage = lazy(() => import('./components/TrafficPage'));
 const DevicesPage = lazy(() => import('./components/DevicesPage'));
 const SubscriptionPage = lazy(() => import('./components/SubscriptionPage'));
 const RoutingPage = lazy(() => import('./components/RoutingPage'));
+const SmartRoutePage = lazy(() => import('./components/SmartRoutePage'));
 const DnsPage = lazy(() => import('./components/DnsPage'));
 const RulesPage = lazy(() => import('./components/RulesPage'));
 const NotifyPage = lazy(() => import('./components/NotifyPage'));
@@ -68,6 +70,7 @@ const PAGE_TITLES = {
   devices: { title: '设备与守护', desc: '局域网设备命名与专属分流、异常流量哨兵与 Tailscale 远程回家' },
   sub: { title: '机场订阅', desc: '多机场 SQLite 管理、内容测速与一键应用' },
   routing: { title: '区域与分流', desc: '节点家宽/专线画像、多维地区策略组与业务服务分流' },
+  smart: { title: '智能竞速', desc: '直连 vs 多区域代理 TTFB 竞速建模、省流判断与一键优化' },
   dns: { title: 'DNS 与去广告', desc: 'ARC 缓存优化、加密 DoH/DoQ、内网 Hosts 与 .mrs 去广告' },
   rules: { title: '规则与预览', desc: '自定义例外规则可视化管理、体检修复与命中测试' },
   notify: { title: '告警与巡检', desc: '多渠道告警通知、自愈阈值与自动静默更新' },
@@ -328,6 +331,7 @@ export default function App() {
                   children: [
                     { key: 'sub', icon: <ApiOutlined />, label: '机场订阅' },
                     { key: 'routing', icon: <GlobalOutlined />, label: '区域与分流' },
+                    { key: 'smart', icon: <ThunderboltOutlined />, label: '智能竞速' },
                     { key: 'dns', icon: <SafetyOutlined />, label: 'DNS 与去广告' },
                     {
                       key: 'rules',
@@ -518,6 +522,16 @@ export default function App() {
                   <div style={{ display: activeKey === 'routing' ? 'block' : 'none' }}>
                     <RoutingPage
                       active={activeKey === 'routing'}
+                      onApplied={loadAll}
+                      onLog={handleLog}
+                      onUnauthorized={handleUnauthorized}
+                    />
+                  </div>
+                )}
+                {mountedKeys.smart && (
+                  <div style={{ display: activeKey === 'smart' ? 'block' : 'none' }}>
+                    <SmartRoutePage
+                      active={activeKey === 'smart'}
                       onApplied={loadAll}
                       onLog={handleLog}
                       onUnauthorized={handleUnauthorized}

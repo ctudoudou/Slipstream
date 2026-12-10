@@ -182,6 +182,24 @@ class SlipstreamDB:
                     acknowledged INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS smart_watch_domains (
+                    domain TEXT PRIMARY KEY,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS path_probes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL,
+                    path_name TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    http_code TEXT NOT NULL DEFAULT '',
+                    ttfb_ms INTEGER NOT NULL DEFAULT 0,
+                    is_peak INTEGER NOT NULL DEFAULT 0,
+                    probed_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_path_probes_domain ON path_probes(domain, probed_at DESC);
                 """
             )
             # 向后兼容老数据库：为 node_profiles 补充解锁检测列
@@ -259,6 +277,7 @@ class SlipstreamDB:
         self.seed_default_routing_if_empty()
         self.seed_default_dns_if_empty()
         self.seed_default_sentinel_if_empty()
+        self.seed_default_smart_domains_if_empty()
 
     @staticmethod
     def default_dns_config():
@@ -506,6 +525,203 @@ class SlipstreamDB:
     def ack_all_sentinel_events(self):
         with self._connect() as conn:
             conn.execute("UPDATE sentinel_events SET acknowledged = 1 WHERE acknowledged = 0")
+
+    # ---------- 智能路径竞速与评分建模 ----------
+    def seed_default_smart_domains_if_empty(self):
+        now = self._now()
+        defaults = [
+            ("github.com", "代码托管与开源仓库（典型灰区）"),
+            ("cdn.jsdelivr.net", "开源静态资源 CDN"),
+            ("registry.npmjs.org", "Node.js npm 镜像源"),
+            ("pypi.org", "Python 包索引"),
+            ("hub.docker.com", "Docker 镜像仓库"),
+            ("store.steampowered.com", "Steam 商店与社区"),
+            ("apple.com", "Apple 官网与更新服务"),
+            ("notion.so", "Notion 在线文档"),
+        ]
+        with self._connect() as conn:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM smart_watch_domains").fetchone()["cnt"] == 0:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO smart_watch_domains (domain, note, created_at) VALUES (?, ?, ?)",
+                    [(d, n, now) for d, n in defaults],
+                )
+
+    def list_smart_domains(self):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT domain, note, created_at FROM smart_watch_domains ORDER BY created_at ASC, domain ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def add_smart_domain(self, domain, note=""):
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO smart_watch_domains (domain, note, created_at) VALUES (?, ?, ?)",
+                (domain.lower().strip(), note or "", now),
+            )
+
+    def delete_smart_domain(self, domain):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM smart_watch_domains WHERE domain = ?", (domain.lower().strip(),))
+            conn.execute("DELETE FROM path_probes WHERE domain = ?", (domain.lower().strip(),))
+
+    def record_path_probe(self, domain, path_name, ok, http_code, ttfb_ms):
+        now = self._now()
+        hour = int(time.strftime("%H"))
+        is_peak = 1 if (20 <= hour <= 23) else 0
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO path_probes (domain, path_name, ok, http_code, ttfb_ms, is_peak, probed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (domain.lower().strip(), path_name, 1 if ok else 0, str(http_code or ""), int(ttfb_ms or 0), is_peak, now),
+            )
+            conn.execute(
+                "DELETE FROM path_probes WHERE id NOT IN (SELECT id FROM path_probes ORDER BY id DESC LIMIT 2000)"
+            )
+
+    def compute_smart_overview(self, current_rule_resolver=None):
+        """基于历史探测数据与成本感知模型计算每个观测域名的最优路径与是否需要机场。"""
+        domains = self.list_smart_domains()
+        watch_set = {d["domain"] for d in domains}
+
+        with self._connect() as conn:
+            probe_rows = conn.execute(
+                "SELECT domain, path_name, ok, ttfb_ms, is_peak, probed_at FROM path_probes ORDER BY id DESC LIMIT 1500"
+            ).fetchall()
+            # 统计近期每个根域名的历史流量，用于估算省流与挖掘高频灰区域名
+            rec_rows = conn.execute(
+                "SELECT host, upload, download, policy FROM proxy_records WHERE host != ''"
+            ).fetchall()
+
+        site_traffic = {}
+        for r in rec_rows:
+            root = self._extract_root_site(r["host"], "")
+            if not root or root.endswith((".lan", ".local")):
+                continue
+            if root not in site_traffic:
+                site_traffic[root] = {"domain": root, "bytes": 0, "count": 0, "policy": r["policy"] or ""}
+            site_traffic[root]["bytes"] += int(r["upload"] or 0) + int(r["download"] or 0)
+            site_traffic[root]["count"] += 1
+
+        # 按 (domain, path_name) 收集最近 10 次探测
+        grouped = {}
+        for pr in probe_rows:
+            key = (pr["domain"], pr["path_name"])
+            lst = grouped.setdefault(key, [])
+            if len(lst) < 10:
+                lst.append(dict(pr))
+
+        items = []
+        recommendations = []
+
+        for d_obj in domains:
+            dom = d_obj["domain"]
+            path_stats = []
+            for (g_dom, p_name), samples in grouped.items():
+                if g_dom != dom:
+                    continue
+                total_n = len(samples)
+                ok_samples = [s for s in samples if s["ok"]]
+                success_rate = len(ok_samples) / float(total_n) if total_n else 0.0
+                ttfb_vals = [int(s["ttfb_ms"]) for s in ok_samples if int(s["ttfb_ms"]) > 0]
+                avg_ttfb = int(round(sum(ttfb_vals) / float(len(ttfb_vals)))) if ttfb_vals else 0
+                if len(ttfb_vals) >= 2:
+                    mean_v = sum(ttfb_vals) / float(len(ttfb_vals))
+                    variance = sum((x - mean_v) ** 2 for x in ttfb_vals) / float(len(ttfb_vals))
+                    jitter = int(round(variance ** 0.5))
+                else:
+                    jitter = 0
+
+                # 成本感知门槛：直连无代理成本惩罚，代理路径附加 35ms 等效门槛（优先省流）
+                cost_penalty = 0 if p_name == "DIRECT" else 35
+                if success_rate == 0:
+                    score = 0.0
+                else:
+                    raw_score = 100.0 * success_rate - (avg_ttfb + cost_penalty) / 8.0 - jitter / 12.0
+                    score = round(max(1.0, min(100.0, raw_score)), 1)
+
+                path_stats.append(
+                    {
+                        "path": p_name,
+                        "samples": total_n,
+                        "success_rate": round(success_rate * 100, 1),
+                        "avg_ttfb_ms": avg_ttfb,
+                        "jitter_ms": jitter,
+                        "score": score,
+                        "last_probed_at": samples[0]["probed_at"],
+                    }
+                )
+
+            path_stats.sort(key=lambda x: (-x["score"], x["avg_ttfb_ms"] or 99999))
+            direct_stat = next((p for p in path_stats if p["path"] == "DIRECT"), None)
+            best_proxy = next((p for p in path_stats if p["path"] != "DIRECT" and p["score"] > 0), None)
+
+            needs_proxy = None
+            recommended_policy = ""
+            reason = "尚未执行竞速探测"
+
+            if path_stats:
+                best = path_stats[0]
+                if direct_stat and direct_stat["success_rate"] >= 90 and (
+                    not best_proxy or direct_stat["score"] >= best_proxy["score"]
+                ):
+                    needs_proxy = False
+                    recommended_policy = "DIRECT"
+                    if best_proxy:
+                        reason = "直连可用率 {}% ({}ms)，综合优于最优代理 {} ({}ms)，无需走机场且节省流量".format(
+                            direct_stat["success_rate"], direct_stat["avg_ttfb_ms"], best_proxy["path"], best_proxy["avg_ttfb_ms"]
+                        )
+                    else:
+                        reason = "直连可用率 {}% ({}ms)，可直接直连".format(
+                            direct_stat["success_rate"], direct_stat["avg_ttfb_ms"]
+                        )
+                elif best["score"] > 0:
+                    needs_proxy = best["path"] != "DIRECT"
+                    recommended_policy = best["path"]
+                    if direct_stat and direct_stat["success_rate"] < 50:
+                        reason = "直连不可达或丢包严重（可用率 {}%），推荐经 {} ({}ms) 转发".format(
+                            direct_stat["success_rate"], best["path"], best["avg_ttfb_ms"]
+                        )
+                    else:
+                        reason = "{} 综合评分最高（{}分，{}ms），显著优于直连".format(
+                            best["path"], best["score"], best["avg_ttfb_ms"]
+                        )
+                else:
+                    reason = "所有路径均超时或不可达"
+
+            current_policy = current_rule_resolver(dom) if current_rule_resolver else ""
+            can_optimize = bool(recommended_policy and current_policy and recommended_policy != current_policy)
+            traffic_bytes = (site_traffic.get(dom) or {}).get("bytes", 0)
+
+            entry = {
+                "domain": dom,
+                "note": d_obj["note"],
+                "paths": path_stats,
+                "direct": direct_stat,
+                "best_proxy": best_proxy,
+                "needs_proxy": needs_proxy,
+                "recommended_policy": recommended_policy,
+                "current_policy": current_policy,
+                "can_optimize": can_optimize,
+                "reason": reason,
+                "recent_bytes": traffic_bytes,
+            }
+            items.append(entry)
+            if can_optimize:
+                recommendations.append(entry)
+
+        discovered = sorted(
+            [v for k, v in site_traffic.items() if k not in watch_set],
+            key=lambda x: (x["count"], x["bytes"]),
+            reverse=True,
+        )[:12]
+
+        return {
+            "domains": items,
+            "recommendations": recommendations,
+            "discovered": discovered,
+        }
 
     @staticmethod
     def _classify_service_provider(host, rule_payload):

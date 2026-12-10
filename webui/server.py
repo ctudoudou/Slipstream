@@ -263,6 +263,118 @@ def run_sentinel_scan(db):
     return {"scanned": True, "new_events": new_events}
 
 
+def probe_http_ttfb(domain, proxy_url=""):
+    """轻量级 HEAD 探测：测量 TLS + HTTP 首字节耗时 (TTFB) 与可达性，几乎零流量消耗。"""
+    url = "https://{}/".format(domain)
+    cmd = [
+        "curl",
+        "-sS",
+        "-I",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "5",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code} %{time_starttransfer}",
+    ]
+    if proxy_url:
+        cmd.extend(["-x", proxy_url])
+    cmd.append(url)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=6)
+        parts = (proc.stdout or "").strip().split()
+        code = parts[0] if len(parts) >= 1 else "000"
+        ttfb_sec = float(parts[1]) if len(parts) >= 2 else (time.monotonic() - t0)
+        ttfb_ms = max(1, int(ttfb_sec * 1000))
+        ok = proc.returncode == 0 and code != "000" and re.match(r"^[234]\d\d$", code) is not None
+        return ok, code, ttfb_ms
+    except Exception:
+        return False, "000", int((time.monotonic() - t0) * 1000)
+
+
+def race_domains_across_paths(db, target_domains=None):
+    """对观测池域名执行多路径竞速：DIRECT（宿主机直连） vs 已启用的区域策略组（经本机代理）。"""
+    env_data = read_env_dict()
+    api_port = env_data.get("API_PORT", "9090")
+    api_secret = env_data.get("API_SECRET", "")
+    mixed_port = env_data.get("MIXED_PORT", "7890")
+    local_proxy = "http://127.0.0.1:{}".format(mixed_port)
+
+    if target_domains:
+        domains = [d.lower().strip() for d in target_domains if d.strip()]
+    else:
+        domains = [d["domain"] for d in db.list_smart_domains()]
+
+    if not domains:
+        return {"ok": True, "probed": 0, "paths": []}
+
+    # 获取 Proxy 组当前选路与可用候选（选取最多前 4 个启用区域组，避免单次竞速耗时过长）
+    proxy_info = fetch_clash_json(api_port, api_secret, "/proxies/Proxy") or {}
+    prev_proxy_now = proxy_info.get("now")
+    available_in_proxy = set(proxy_info.get("all") or [])
+
+    enabled_regions = [r["name"] for r in db.list_region_groups() if r.get("enabled") and r["name"] in available_in_proxy]
+    proxy_paths = enabled_regions[:4]
+    if not proxy_paths and prev_proxy_now and prev_proxy_now != "DIRECT":
+        proxy_paths = [prev_proxy_now]
+
+    probed_count = 0
+    try:
+        # 1. 先统一测所有域名的 DIRECT 直连（宿主机直连不经过代理）
+        for dom in domains:
+            ok, code, ms = probe_http_ttfb(dom, proxy_url="")
+            db.record_path_probe(dom, "DIRECT", ok, code, ms)
+            probed_count += 1
+
+        # 2. 依次切换 Proxy 策略组测每个区域路径
+        for p_name in proxy_paths:
+            switched = fetch_clash_json(api_port, api_secret, "/proxies/Proxy", method="PUT", body_obj={"name": p_name})
+            if switched is None:
+                continue
+            for dom in domains:
+                ok, code, ms = probe_http_ttfb(dom, proxy_url=local_proxy)
+                db.record_path_probe(dom, p_name, ok, code, ms)
+                probed_count += 1
+    finally:
+        if prev_proxy_now:
+            fetch_clash_json(api_port, api_secret, "/proxies/Proxy", method="PUT", body_obj={"name": prev_proxy_now})
+
+    return {"ok": True, "probed": probed_count, "paths": ["DIRECT"] + proxy_paths}
+
+
+def apply_smart_rules_to_custom(db, items):
+    """将采纳的智能推荐规则合并写入 SQLite custom_rules 与 config/custom-rules.yaml（替换同域名旧规则）。"""
+    raw = db.get_custom_rules()
+    lines = raw.splitlines()
+    target_map = {str(it["domain"]).lower().strip(): str(it["policy"]).strip() for it in items if it.get("domain") and it.get("policy")}
+
+    kept = []
+    for line in lines:
+        stripped = line.strip()
+        replaced = False
+        for dom in target_map:
+            if stripped.lower().startswith("- domain-suffix,{},".format(dom)) or stripped.lower().startswith("- domain,{},".format(dom)):
+                replaced = True
+                break
+        if not replaced:
+            kept.append(line)
+
+    for dom, pol in target_map.items():
+        kept.append("- DOMAIN-SUFFIX,{},{}".format(dom, pol))
+
+    new_raw = "\n".join(kept).strip() + "\n"
+    db.set_custom_rules(new_raw)
+    os.makedirs(os.path.dirname(CUSTOM_RULES_FILE), exist_ok=True)
+    tmp_rules = "{}.tmp.{}".format(CUSTOM_RULES_FILE, os.getpid())
+    with open(tmp_rules, "w", encoding="utf-8") as fh:
+        fh.write(new_raw)
+    os.replace(tmp_rules, CUSTOM_RULES_FILE)
+    return new_raw
+
+
 def sync_dns_export(db):
     """将 SQLite 中的 DNS 与去广告配置原子导出到 runtime/dns.json。"""
     cfg = db.get_dns_config()
@@ -1760,6 +1872,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, data)
             return
 
+        if path == "/api/smart/overview":
+            db = get_db()
+            custom_raw = db.get_custom_rules()
+
+            def _resolve_current(dom):
+                res = preview_rule_match(dom, custom_raw)
+                return res.get("policy", "") if res.get("ok") else ""
+
+            overview = db.compute_smart_overview(current_rule_resolver=_resolve_current)
+            self._send_json(200, overview)
+            return
+
         if path == "/api/proxy-records":
             poll_mihomo_connections_once()
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -2237,6 +2361,44 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200 if rc == 0 else 500, {"ok": rc == 0, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out})
             return
 
+        if path == "/api/smart/domains":
+            dom = str(body.get("domain", "")).strip().lower()
+            dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].split(":", 1)[0]
+            if not dom or not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", dom):
+                self._send_json(400, {"error": "请输入有效的域名（如 github.com）"})
+                return
+            db = get_db()
+            db.add_smart_domain(dom, str(body.get("note", "")).strip()[:60])
+            self._send_json(201, {"ok": True, "domain": dom})
+            return
+
+        if path == "/api/smart/race":
+            db = get_db()
+            dom = str(body.get("domain", "")).strip()
+            target_domains = [dom] if dom else None
+            t0 = time.monotonic()
+            res = race_domains_across_paths(db, target_domains=target_domains)
+            res["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+            db.record_audit_log("smart_race", True, res["elapsed_ms"], "竞速完成：{} 次探测，路径 {}".format(res["probed"], ", ".join(res["paths"])))
+            self._send_json(200, res)
+            return
+
+        if path == "/api/smart/apply":
+            items = body.get("items")
+            if not isinstance(items, list) or len(items) == 0:
+                self._send_json(400, {"error": "请提供要采纳的优化项列表"})
+                return
+            db = get_db()
+            apply_smart_rules_to_custom(db, items)
+            cmd = [os.path.join(ROOT_DIR, "scripts", "update.sh"), "--skip-fetch"]
+            rc, out, elapsed_ms = run_script(cmd)
+            db.record_audit_log("smart_apply", rc == 0, elapsed_ms, out)
+            self._send_json(
+                200 if rc == 0 else 500,
+                {"ok": rc == 0, "saved": True, "returncode": rc, "elapsed_ms": elapsed_ms, "output": out},
+            )
+            return
+
         if path == "/api/actions/probe":
             env_data = read_env_dict()
             res = run_connectivity_probe(env_data.get("MIXED_PORT", "7890"))
@@ -2408,6 +2570,14 @@ class AdminHandler(BaseHTTPRequestHandler):
             db = get_db()
             db.delete_device(ip)
             sync_devices_export(db)
+            self._send_json(200, {"ok": True})
+            return
+
+        m_smart_del = re.match(r"^/api/smart/domains/([A-Za-z0-9._-]+)$", path)
+        if m_smart_del:
+            dom = m_smart_del.group(1)
+            db = get_db()
+            db.delete_smart_domain(dom)
             self._send_json(200, {"ok": True})
             return
 

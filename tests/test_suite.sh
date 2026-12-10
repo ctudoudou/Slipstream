@@ -741,6 +741,35 @@ dns_cfg = db.set_dns_config({
 assert dns_cfg["cache_algorithm"] == "arc"
 server.sync_dns_export(db)
 assert os.path.isfile(os.path.join("${WS_SETUP}", "runtime", "dns.json"))
+
+# 测试智能路径竞速（直连 vs 区域代理）与成本感知省流评分模型
+smart_doms = db.list_smart_domains()
+assert len(smart_doms) >= 8, "default smart watch domains seeded"
+db.add_smart_domain("example-fast.org", "测试直连优先")
+db.add_smart_domain("example-blocked.org", "测试代理优先")
+# 场景1: DIRECT 30ms 100% vs 香港 60ms 100% -> 应推荐 DIRECT（省流且更快）
+db.record_path_probe("example-fast.org", "DIRECT", True, "200", 30)
+db.record_path_probe("example-fast.org", "DIRECT", True, "200", 34)
+db.record_path_probe("example-fast.org", "🇭🇰 香港", True, "200", 60)
+# 场景2: DIRECT 超时失败 vs 香港 50ms 100% -> 应推荐 🇭🇰 香港
+db.record_path_probe("example-blocked.org", "DIRECT", False, "000", 0)
+db.record_path_probe("example-blocked.org", "🇭🇰 香港", True, "200", 50)
+smart_ov = db.compute_smart_overview(current_rule_resolver=lambda dom: "Proxy")
+by_dom = {d["domain"]: d for d in smart_ov["domains"]}
+assert by_dom["example-fast.org"]["needs_proxy"] is False and by_dom["example-fast.org"]["recommended_policy"] == "DIRECT"
+assert by_dom["example-fast.org"]["can_optimize"] is True
+assert by_dom["example-blocked.org"]["needs_proxy"] is True and by_dom["example-blocked.org"]["recommended_policy"] == "🇭🇰 香港"
+assert len(smart_ov["recommendations"]) >= 2
+# 测试一键采纳写回 custom_rules 并去重覆盖
+server.apply_smart_rules_to_custom(db, [
+    {"domain": "example-fast.org", "policy": "DIRECT"},
+    {"domain": "example-blocked.org", "policy": "🇭🇰 香港"},
+])
+cr_after = db.get_custom_rules()
+assert "- DOMAIN-SUFFIX,example-fast.org,DIRECT" in cr_after
+assert "- DOMAIN-SUFFIX,example-blocked.org,🇭🇰 香港" in cr_after
+db.delete_smart_domain("example-fast.org")
+db.delete_smart_domain("example-blocked.org")
 PYEOF
   pass "webui/server.py SQLite 多机场、订阅解析、规则体检修复与命中预览全部通过"
 fi
