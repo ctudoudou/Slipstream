@@ -169,6 +169,11 @@ dns:
     - "+.weixin.qq.com"
     - "+.wechat.com"
     - "+.tencent.com"
+    - "tracker.*"
+    - "+.tracker.*"
+    - "router.bittorrent.com"
+    - "router.utorrent.com"
+    - "dht.transmissionbt.com"
     - "rule-set:private"
 EOF
       for item in "${DNS_EXTRA_FAKEIP_FILTER[@]+"${DNS_EXTRA_FAKEIP_FILTER[@]}"}"; do
@@ -363,6 +368,11 @@ dns:
     - "+.weixin.qq.com"
     - "+.wechat.com"
     - "+.tencent.com"
+    - "tracker.*"
+    - "+.tracker.*"
+    - "router.bittorrent.com"
+    - "router.utorrent.com"
+    - "dht.transmissionbt.com"
     - "rule-set:private"
 EOF
       for item in "${DNS_EXTRA_FAKEIP_FILTER[@]+"${DNS_EXTRA_FAKEIP_FILTER[@]}"}"; do
@@ -950,6 +960,18 @@ EOF
             cat >> "$tmp_multi" <<'EOF'
   - RULE-SET,cn,DIRECT
   - RULE-SET,cn-ip,DIRECT,no-resolve
+  # PT/BT 兜底直连规则: 防止 P2P/Tracker/DHT 流量误走机场导致消耗流量或封号
+  - DOMAIN-KEYWORD,announce,DIRECT
+  - DOMAIN-KEYWORD,torrent,DIRECT
+  - DOMAIN-KEYWORD,tracker,DIRECT
+  - DOMAIN-SUFFIX,router.bittorrent.com,DIRECT
+  - DOMAIN-SUFFIX,router.utorrent.com,DIRECT
+  - DOMAIN-SUFFIX,dht.transmissionbt.com,DIRECT
+  - DOMAIN-SUFFIX,dht.aelitis.com,DIRECT
+  - DOMAIN-SUFFIX,dht.libtorrent.org,DIRECT
+  - DST-PORT,6881-6889,DIRECT
+  - DST-PORT,6969,DIRECT
+  - DST-PORT,51413,DIRECT
   - RULE-SET,geolocation-not-cn,Proxy
   - MATCH,Proxy
 EOF

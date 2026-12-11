@@ -1390,6 +1390,32 @@ def preview_rule_match(target, raw_text):
                 "policy": "DIRECT",
                 "explanation": "命中内置中国大陆域名规则集，直连访问。",
             }
+        pt_bt_domains = (
+            "router.bittorrent.com",
+            "router.utorrent.com",
+            "dht.transmissionbt.com",
+            "dht.aelitis.com",
+            "dht.libtorrent.org",
+        )
+        if any(target == d or target.endswith("." + d) for d in pt_bt_domains):
+            return {
+                "ok": True,
+                "target": target,
+                "source": "builtin",
+                "matched_rule": "- DOMAIN-SUFFIX,{},DIRECT".format(target),
+                "policy": "DIRECT",
+                "explanation": "命中内置 PT/BT DHT 兜底直连规则，避免 P2P 流量误走机场。",
+            }
+        for kw in ("announce", "torrent", "tracker"):
+            if kw in target:
+                return {
+                    "ok": True,
+                    "target": target,
+                    "source": "builtin",
+                    "matched_rule": "- DOMAIN-KEYWORD,{},DIRECT".format(kw),
+                    "policy": "DIRECT",
+                    "explanation": "命中内置 PT/BT 兜底直连规则，避免 Tracker/BT 流量误走机场。",
+                }
     else:
         if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
             return {

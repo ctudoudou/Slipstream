@@ -10,6 +10,9 @@
 # - SRC-IP-CIDR,192.168.1.50/32,Proxy
 # 指定设备直连 (如游戏机)
 # - SRC-IP-CIDR,192.168.1.60/32,DIRECT
+# PT/BT 下载机或客户端监听端口直连 (配合内置 PT/BT 兜底规则，避免随机高位端口走代理)
+# - SRC-IP-CIDR,192.168.1.100/32,DIRECT
+# - SRC-PORT,51413,DIRECT
 # 某域名走 AI 组
 # - DOMAIN-SUFFIX,example-ai.com,AI
 # 屏蔽广告域名

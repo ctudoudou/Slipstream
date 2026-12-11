@@ -770,6 +770,8 @@ assert "- DOMAIN-SUFFIX,example-fast.org,DIRECT" in cr_after
 assert "- DOMAIN-SUFFIX,example-blocked.org,🇭🇰 香港" in cr_after
 db.delete_smart_domain("example-fast.org")
 db.delete_smart_domain("example-blocked.org")
+assert server.preview_rule_match("tracker.opentrackr.org", "")["policy"] == "DIRECT"
+assert server.preview_rule_match("router.bittorrent.com", "")["policy"] == "DIRECT"
 PYEOF
   pass "webui/server.py SQLite 多机场、订阅解析、规则体检修复与命中预览全部通过"
 fi
@@ -802,6 +804,9 @@ assert_contains "$multi_cfg" '"nas.lan": 192.168.8.10' "内网 Hosts 静态解�
 assert_contains "$multi_cfg" '"+.nintendo.net"' "自定义 Fake-IP 排除白名单正确渲染"
 assert_contains "$multi_cfg" 'RULE-SET,adblock,REJECT-DROP' "去广告规则集正确注入"
 assert_contains "$multi_cfg" 'SRC-IP-CIDR,192.168.8.50/32,🇸🇬 新加坡' "设备级专属分流规则正确注入"
+assert_contains "$multi_cfg" 'DOMAIN-KEYWORD,tracker,DIRECT' "PT/BT Tracker 兜底直连规则正确注入"
+assert_contains "$multi_cfg" 'DST-PORT,6881-6889,DIRECT' "PT/BT 常用端口兜底直连规则正确注入"
+assert_contains "$multi_cfg" '"router.bittorrent.com"' "PT/BT DHT 域名已加入 fake-ip-filter"
 assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual 组汇总全部启用机场"
 
 # 8.6 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）
