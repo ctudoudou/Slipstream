@@ -54,6 +54,33 @@ resolve_state_file() {
   fi
 }
 
+fetch_github_latest_via_redirect() {
+  local repo="$1"
+  local url="https://github.com/${repo}/releases/latest"
+  local -a base_args=(-fsSL -I --connect-timeout 5 --max-time 12 -A "Slipstream-Updater" -o /dev/null -w '%{url_effective}')
+  local final_url=""
+
+  if [[ -n "${MIXED_PORT:-}" ]]; then
+    final_url="$(curl "${base_args[@]}" -x "http://127.0.0.1:${MIXED_PORT}" "$url" 2>/dev/null || true)"
+  fi
+  if [[ -z "$final_url" && -n "${SUB_FETCH_PROXY:-}" ]]; then
+    final_url="$(curl "${base_args[@]}" -x "${SUB_FETCH_PROXY}" "$url" 2>/dev/null || true)"
+  fi
+  if [[ -z "$final_url" ]]; then
+    final_url="$(curl "${base_args[@]}" "$url" 2>/dev/null || true)"
+  fi
+
+  if [[ "$final_url" == *"/releases/tag/"* ]]; then
+    local tag="${final_url##*/releases/tag/}"
+    tag="${tag%%[?#]*}"
+    if [[ -n "$tag" ]]; then
+      jq -n --arg tag "$tag" --arg url "$final_url" '{tag_name: $tag, html_url: $url}'
+      return 0
+    fi
+  fi
+  return 0
+}
+
 fetch_github_latest_json() {
   local repo="$1"
   local url="https://api.github.com/repos/${repo}/releases/latest"
@@ -72,6 +99,15 @@ fetch_github_latest_json() {
   fi
   if [[ -z "$out" ]]; then
     out="$(curl "${base_args[@]}" "$url" 2>/dev/null || true)"
+  fi
+
+  # 若共享代理 IP 触发 GitHub API 限流（403）导致返回空或无 tag_name，自动回退到免限流的 releases/latest 重定向
+  local parsed_tag=""
+  if [[ -n "$out" ]]; then
+    parsed_tag="$(printf '%s' "$out" | jq -r '.tag_name // empty' 2>/dev/null || true)"
+  fi
+  if [[ -z "$parsed_tag" ]]; then
+    out="$(fetch_github_latest_via_redirect "$repo")"
   fi
   printf '%s' "$out"
 }

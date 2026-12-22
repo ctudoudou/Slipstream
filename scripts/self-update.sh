@@ -158,23 +158,28 @@ main() {
       api_url="https://api.github.com/repos/${UPDATE_CHECK_REPO}/releases/latest"
     fi
 
-    log_info "正在查询 Release 元数据: ${api_url}"
-    local rel_json
-    if ! rel_json="$(curl_with_fallback "$api_url")"; then
-      log_error "获取 Release 信息失败。如为私有仓库，请在 .env 或 Web 控制台配置 GITHUB_TOKEN。"
-      exit 1
-    fi
-
-    local arch asset_name asset_api_url asset_browser_url rel_tag
+    local arch asset_name asset_api_url="" asset_browser_url="" rel_tag=""
     arch="$(detect_arch)"
     asset_name="slipstream-bundle-${arch}.zip"
-    rel_tag="$(printf '%s' "$rel_json" | jq -r '.tag_name // empty')"
-    asset_api_url="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .url' | head -n1)"
-    asset_browser_url="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .browser_download_url' | head -n1)"
 
+    log_info "正在查询 Release 元数据: ${api_url}"
+    local rel_json=""
+    if rel_json="$(curl_with_fallback "$api_url")"; then
+      rel_tag="$(printf '%s' "$rel_json" | jq -r '.tag_name // empty' 2>/dev/null || true)"
+      asset_api_url="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .url' 2>/dev/null | head -n1 || true)"
+      asset_browser_url="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .browser_download_url' 2>/dev/null | head -n1 || true)"
+    fi
+
+    # 若共享代理 IP 触发 GitHub API 限流，自动回退到免限流的直链下载（公开仓库无需 Token）
     if [[ -z "$asset_api_url" && -z "$asset_browser_url" ]]; then
-      log_error "Release (${rel_tag:-unknown}) 中未找到匹配当前架构的部署包: ${asset_name}"
-      exit 1
+      if [[ -n "$TARGET_TAG" ]]; then
+        rel_tag="$TARGET_TAG"
+        asset_browser_url="https://github.com/${UPDATE_CHECK_REPO}/releases/download/${TARGET_TAG}/${asset_name}"
+      else
+        rel_tag="latest"
+        asset_browser_url="https://github.com/${UPDATE_CHECK_REPO}/releases/latest/download/${asset_name}"
+      fi
+      log_warn "GitHub API 查询受限或未返回资产信息，自动回退直链下载: ${asset_browser_url}"
     fi
 
     zip_path="${_UPD_TMP_DIR}/${asset_name}"
