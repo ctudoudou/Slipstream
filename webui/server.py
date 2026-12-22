@@ -909,10 +909,94 @@ CANONICAL_POLICIES = {
     "proxy": "Proxy",
     "ai": "AI",
     "reject": "REJECT",
+    "reject-drop": "REJECT-DROP",
     "auto-primary": "Auto-Primary",
     "auto-backup": "Auto-Backup",
     "manual": "Manual",
 }
+
+
+def _sanitize_airport_group_name(raw, fallback):
+    cleaned = re.sub(r'["\'\\\[\],:\r\n]', "", str(raw or "")).strip()
+    return "Auto-{}".format(cleaned if cleaned else fallback)
+
+
+def _svc_display_name(slug, name):
+    if slug == "ai":
+        return "AI"
+    return name or slug
+
+
+def get_available_policies(db):
+    """汇总当前所有可用的出站策略组（基础策略 + 区域策略组 + 机场自动组 + 业务服务组）。"""
+    builtin = [
+        {"value": "DIRECT", "label": "DIRECT（直连放行）", "category": "builtin"},
+        {"value": "Proxy", "label": "Proxy（默认主代理）", "category": "builtin"},
+        {"value": "REJECT", "label": "REJECT（拦截屏蔽）", "category": "builtin"},
+        {"value": "REJECT-DROP", "label": "REJECT-DROP（静默丢弃）", "category": "builtin"},
+        {"value": "Manual", "label": "Manual（手动选节点）", "category": "builtin"},
+    ]
+
+    regions = []
+    for r in db.list_region_groups():
+        if not r.get("enabled"):
+            continue
+        rname = (r.get("name") or "").strip()
+        if rname:
+            regions.append({
+                "value": rname,
+                "label": "{}（{}）".format(rname, r.get("strategy") or "url-test"),
+                "category": "region",
+            })
+
+    airports = []
+    seen_ag = set()
+    for s in db.list_subscriptions():
+        if not s.get("enabled"):
+            continue
+        gname = _sanitize_airport_group_name(s.get("name"), s.get("slug"))
+        if gname in seen_ag:
+            gname = "{}-{}".format(gname, s.get("slug"))
+        seen_ag.add(gname)
+        airports.append({
+            "value": gname,
+            "label": "{}（机场自动组）".format(gname),
+            "category": "airport",
+        })
+
+    services = []
+    for svc in db.list_service_routes():
+        if not svc.get("enabled"):
+            continue
+        sname = _svc_display_name(svc.get("slug", ""), svc.get("name", ""))
+        if sname:
+            services.append({
+                "value": sname,
+                "label": "{}（服务分流组 → {}）".format(sname, svc.get("target") or "Proxy"),
+                "category": "service",
+            })
+    if not any(x["value"] == "AI" for x in services):
+        services.insert(0, {"value": "AI", "label": "AI（AI 专用策略组）", "category": "service"})
+
+    groups = [
+        {"label": "基础策略", "key": "builtin", "options": builtin},
+    ]
+    if regions:
+        groups.append({"label": "区域转发组（如 HK / JP / US）", "key": "region", "options": regions})
+    if airports:
+        groups.append({"label": "机场自动组", "key": "airport", "options": airports})
+    if services:
+        groups.append({"label": "业务服务组", "key": "service", "options": services})
+
+    valid_names = []
+    seen = set()
+    for g in groups:
+        for opt in g["options"]:
+            if opt["value"] not in seen:
+                seen.add(opt["value"])
+                valid_names.append(opt["value"])
+
+    return {"groups": groups, "valid_names": valid_names}
 
 IP_RULE_TYPES = {"IP-CIDR", "IP-CIDR6", "GEOIP"}
 
@@ -1247,8 +1331,13 @@ def test_subscription_url(url, fetch_mode="auto", fetch_proxy="", mixed_port="78
     }
 
 
-def validate_and_fix_rules(raw_text):
+def validate_and_fix_rules(raw_text, extra_valid_policies=None):
     """解析、校验并一键修复 custom-rules.yaml 规则。"""
+    extra_map = {}
+    for p in (extra_valid_policies or []):
+        ps = str(p or "").strip()
+        if ps:
+            extra_map[ps.lower()] = ps
     issues = []
     parsed_rules = []
     fixed_lines = []
@@ -1394,7 +1483,13 @@ def validate_and_fix_rules(raw_text):
                 })
                 line_fixed = True
 
-        policy = CANONICAL_POLICIES.get(policy_raw.lower(), policy_raw)
+        if policy_raw.lower() in CANONICAL_POLICIES:
+            policy = CANONICAL_POLICIES[policy_raw.lower()]
+        elif policy_raw.lower() in extra_map:
+            policy = extra_map[policy_raw.lower()]
+        else:
+            policy = policy_raw
+
         if policy != policy_raw:
             issues.append({
                 "line": idx,
@@ -1403,11 +1498,11 @@ def validate_and_fix_rules(raw_text):
                 "original": orig_line,
             })
             line_fixed = True
-        elif policy_raw.lower() not in CANONICAL_POLICIES:
+        elif policy_raw.lower() not in CANONICAL_POLICIES and policy_raw.lower() not in extra_map:
             issues.append({
                 "line": idx,
                 "severity": "warning",
-                "message": "策略 '{}' 非内置策略（内置：DIRECT / Proxy / AI / REJECT）".format(policy_raw),
+                "message": "策略 '{}' 未在当前已启用的基础/区域/机场/服务策略组中找到".format(policy_raw),
                 "original": orig_line,
             })
 
@@ -2129,6 +2224,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
 
+        if path == "/api/rules/policies":
+            db = get_db()
+            self._send_json(200, get_available_policies(db))
+            return
+
         if path == "/api/config":
             db = get_db()
             env_data = read_env_dict()
@@ -2789,8 +2889,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/rules/validate":
+            db = get_db()
             raw = str(body.get("raw", ""))
-            result = validate_and_fix_rules(raw)
+            valid_names = get_available_policies(db)["valid_names"]
+            result = validate_and_fix_rules(raw, extra_valid_policies=valid_names)
             self._send_json(200, result)
             return
 

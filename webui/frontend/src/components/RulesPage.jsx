@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Badge,
@@ -37,14 +37,23 @@ const RULE_TYPE_OPTIONS = [
   { value: 'DOMAIN-KEYWORD', label: 'DOMAIN-KEYWORD（域名关键词）' },
   { value: 'IP-CIDR', label: 'IP-CIDR（目标 IP 段）' },
   { value: 'SRC-IP-CIDR', label: 'SRC-IP-CIDR（源设备 IP）' },
+  { value: 'DST-PORT', label: 'DST-PORT（目标端口）' },
+  { value: 'SRC-PORT', label: 'SRC-PORT（源监听端口）' },
   { value: 'DOMAIN-REGEX', label: 'DOMAIN-REGEX（正则域名）' },
 ];
 
-const POLICY_OPTIONS = [
-  { value: 'DIRECT', label: 'DIRECT（直连）' },
-  { value: 'Proxy', label: 'Proxy（走代理）' },
-  { value: 'AI', label: 'AI（AI 专用策略组）' },
-  { value: 'REJECT', label: 'REJECT（拦截屏蔽）' },
+const FALLBACK_POLICY_GROUPS = [
+  {
+    label: '基础策略',
+    key: 'builtin',
+    options: [
+      { value: 'DIRECT', label: 'DIRECT（直连放行）', category: 'builtin' },
+      { value: 'Proxy', label: 'Proxy（默认主代理）', category: 'builtin' },
+      { value: 'AI', label: 'AI（AI 专用策略组）', category: 'service' },
+      { value: 'REJECT', label: 'REJECT（拦截屏蔽）', category: 'builtin' },
+      { value: 'REJECT-DROP', label: 'REJECT-DROP（静默丢弃）', category: 'builtin' },
+    ],
+  },
 ];
 
 const POLICY_COLORS = {
@@ -52,21 +61,21 @@ const POLICY_COLORS = {
   Proxy: 'blue',
   AI: 'purple',
   REJECT: 'red',
+  'REJECT-DROP': 'volcano',
+  Manual: 'cyan',
 };
 
-const PRESET_TEMPLATES = [
-  { label: '内网 NAS 直连', line: '- DOMAIN-SUFFIX,nas.lan,DIRECT' },
-  { label: '内网网段直连', line: '- IP-CIDR,192.168.1.0/24,DIRECT,no-resolve' },
-  { label: '指定设备走代理', line: '- SRC-IP-CIDR,192.168.1.50/32,Proxy' },
-  { label: '指定设备直连', line: '- SRC-IP-CIDR,192.168.1.60/32,DIRECT' },
-  { label: 'AI 域名分流', line: '- DOMAIN-SUFFIX,openai.com,AI' },
-  { label: '屏蔽广告域名', line: '- DOMAIN-SUFFIX,ads.example.com,REJECT' },
-];
+function getPolicyTagColor(p) {
+  if (POLICY_COLORS[p]) return POLICY_COLORS[p];
+  if (p && p.startsWith('Auto-')) return 'geekblue';
+  return 'processing';
+}
 
-export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, onUnauthorized }) {
+export default function RulesPage({ active, raw, savedRaw, onChangeRaw, onSaved, onLog, onUnauthorized }) {
   const [validation, setValidation] = useState(null);
   const [validating, setValidating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [policyGroups, setPolicyGroups] = useState(FALLBACK_POLICY_GROUPS);
 
   const isDirty = (raw || '') !== (savedRaw || '');
 
@@ -79,6 +88,17 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
   const [previewTarget, setPreviewTarget] = useState('');
   const [previewRes, setPreviewRes] = useState(null);
   const [previewing, setPreviewing] = useState(false);
+
+  const loadPolicies = useCallback(async () => {
+    try {
+      const res = await apiRequest('/api/rules/policies', { onUnauthorized });
+      if (res.ok && Array.isArray(res.data?.groups) && res.data.groups.length > 0) {
+        setPolicyGroups(res.data.groups);
+      }
+    } catch (_) {
+      // keep fallback
+    }
+  }, [onUnauthorized]);
 
   const runValidate = useCallback(
     async (text) => {
@@ -100,8 +120,48 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
   );
 
   useEffect(() => {
+    if (active) {
+      loadPolicies();
+    }
+  }, [active, loadPolicies]);
+
+  useEffect(() => {
+    loadPolicies();
+  }, [loadPolicies]);
+
+  useEffect(() => {
     runValidate(raw || '');
   }, [raw, runValidate]);
+
+  const selectOptions = useMemo(
+    () =>
+      policyGroups.map((g) => ({
+        label: g.label,
+        options: (g.options || []).map((opt) => ({
+          value: opt.value,
+          label: opt.label,
+        })),
+      })),
+    [policyGroups]
+  );
+
+  const presetTemplates = useMemo(() => {
+    const base = [
+      { label: '内网 NAS 直连', line: '- DOMAIN-SUFFIX,nas.lan,DIRECT' },
+      { label: '内网网段直连', line: '- IP-CIDR,192.168.1.0/24,DIRECT,no-resolve' },
+      { label: '指定设备直连', line: '- SRC-IP-CIDR,192.168.1.60/32,DIRECT' },
+      { label: 'AI 域名分流', line: '- DOMAIN-SUFFIX,openai.com,AI' },
+      { label: '屏蔽广告域名', line: '- DOMAIN-SUFFIX,ads.example.com,REJECT' },
+    ];
+    const regionGroup = policyGroups.find((g) => g.key === 'region');
+    if (regionGroup && regionGroup.options?.length > 0) {
+      const hk = regionGroup.options.find((o) => o.value.includes('香港') || /HK/i.test(o.value));
+      const jp = regionGroup.options.find((o) => o.value.includes('日本') || /JP/i.test(o.value));
+      if (hk) base.push({ label: `域名走 ${hk.value}`, line: `- DOMAIN-SUFFIX,example-hk.com,${hk.value}` });
+      if (jp) base.push({ label: `域名走 ${jp.value}`, line: `- DOMAIN-SUFFIX,example-jp.com,${jp.value}` });
+    }
+    return base;
+  }, [policyGroups]);
 
   const appendRuleLine = (line) => {
     const base = (raw || '').trimEnd();
@@ -112,13 +172,29 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
   const handleAddRule = () => {
     const v = newValue.trim();
     if (!v) {
-      message.warning('请输入匹配值（如域名或 IP/CIDR）');
+      message.warning('请输入匹配值（如域名、IP/CIDR 或端口）');
       return;
     }
     const extra = newType === 'IP-CIDR' ? ',no-resolve' : '';
     appendRuleLine(`- ${newType},${v},${newPolicy}${extra}`);
     setNewValue('');
-    message.info('已加入待保存列表，请点击右上角「保存并快速生效」或「仅保存」');
+    message.info(`已加入待保存列表（策略：${newPolicy}），请点击右上角「保存并快速生效」`);
+  };
+
+  const handleChangeRulePolicy = (rec, nextPolicy) => {
+    const lines = (raw || '').split(/\r?\n/);
+    const idx = rec.line - 1;
+    if (idx < 0 || idx >= lines.length) return;
+    let newLine;
+    if (rec.type === 'MATCH') {
+      newLine = `- MATCH,${nextPolicy}`;
+    } else if (rec.extra) {
+      newLine = `- ${rec.type},${rec.value},${nextPolicy},${rec.extra}`;
+    } else {
+      newLine = `- ${rec.type},${rec.value},${nextPolicy}`;
+    }
+    lines[idx] = newLine;
+    onChangeRaw(lines.join('\n'));
   };
 
   const handleDeleteRule = (lineNumber) => {
@@ -191,7 +267,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
       title: '类型',
       dataIndex: 'type',
       key: 'type',
-      width: 150,
+      width: 145,
       render: (t) => <Tag color="geekblue">{t}</Tag>,
     },
     {
@@ -201,11 +277,21 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
       render: (v) => <Text code>{v || '*'}</Text>,
     },
     {
-      title: '出站策略',
+      title: '出站策略（可直接切换区域/机场/服务组）',
       dataIndex: 'policy',
       key: 'policy',
-      width: 110,
-      render: (p) => <Tag color={POLICY_COLORS[p] || 'default'}>{p}</Tag>,
+      width: 240,
+      render: (p, rec) => (
+        <Select
+          size="small"
+          showSearch
+          optionFilterProp="label"
+          style={{ width: '100%' }}
+          value={p}
+          options={selectOptions}
+          onChange={(val) => handleChangeRulePolicy(rec, val)}
+        />
+      ),
     },
     {
       title: '附加项',
@@ -217,7 +303,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
     {
       title: '操作',
       key: 'action',
-      width: 80,
+      width: 68,
       render: (_, rec) => (
         <Button
           type="text"
@@ -270,7 +356,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
                 <Space wrap>
                   <span>目标 <Text code>{previewRes.target}</Text></span>
                   <span>→ 策略</span>
-                  <Tag color={POLICY_COLORS[previewRes.policy] || 'blue'}>{previewRes.policy}</Tag>
+                  <Tag color={getPolicyTagColor(previewRes.policy)}>{previewRes.policy}</Tag>
                   <Tag color={previewRes.source === 'custom' ? 'gold' : 'default'}>
                     {previewRes.source === 'custom' ? '自定义规则' : '内置规则'}
                   </Tag>
@@ -344,7 +430,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
             showIcon
             icon={<CheckCircleOutlined />}
             style={{ marginBottom: 16 }}
-            message={`规则格式完全正常（当前共 ${(validation.parsed_rules || []).length} 条生效自定义规则）`}
+            message={`规则格式完全正常（当前共 ${(validation.parsed_rules || []).length} 条生效自定义规则，支持直连 / 区域转发组 / 机场自动组 / 业务服务组）`}
           />
         ) : null}
 
@@ -361,7 +447,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
               children: (
                 <Space direction="vertical" size={12} style={{ width: '100%' }}>
                   <Row gutter={[8, 8]}>
-                    <Col xs={24} sm={7}>
+                    <Col xs={24} sm={6}>
                       <Select
                         style={{ width: '100%' }}
                         value={newType}
@@ -369,20 +455,23 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
                         options={RULE_TYPE_OPTIONS}
                       />
                     </Col>
-                    <Col xs={24} sm={9}>
+                    <Col xs={24} sm={8}>
                       <Input
                         value={newValue}
                         onChange={(e) => setNewValue(e.target.value)}
                         onPressEnter={handleAddRule}
-                        placeholder="如 nas.lan 或 192.168.1.50/32"
+                        placeholder="如 example.com、192.168.1.50/32 或 51413"
                       />
                     </Col>
-                    <Col xs={16} sm={5}>
+                    <Col xs={16} sm={7}>
                       <Select
+                        showSearch
+                        optionFilterProp="label"
                         style={{ width: '100%' }}
                         value={newPolicy}
                         onChange={setNewPolicy}
-                        options={POLICY_OPTIONS}
+                        options={selectOptions}
+                        placeholder="搜索或选择策略（支持香港/日本/美国等区域组）"
                       />
                     </Col>
                     <Col xs={8} sm={3}>
@@ -394,7 +483,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
 
                   <Space wrap size={6}>
                     <Text type="secondary" style={{ fontSize: 12 }}>常用模板一键添加：</Text>
-                    {PRESET_TEMPLATES.map((tpl) => (
+                    {presetTemplates.map((tpl) => (
                       <Button key={tpl.label} size="small" onClick={() => appendRuleLine(tpl.line)}>
                         + {tpl.label}
                       </Button>
@@ -409,7 +498,8 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
                     columns={columns}
                     dataSource={validation?.parsed_rules || []}
                     pagination={false}
-                    locale={{ emptyText: '暂无自定义规则，可在上方快速添加或点击常用模板' }}
+                    scroll={{ x: 760 }}
+                    locale={{ emptyText: '暂无自定义规则，可在上方选择域名与区域策略组快速添加' }}
                   />
                 </Space>
               ),
@@ -424,7 +514,7 @@ export default function RulesPage({ raw, savedRaw, onChangeRaw, onSaved, onLog, 
                   onBlur={() => runValidate(raw)}
                   rows={14}
                   style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13 }}
-                  placeholder="# 每行一条以 - 开头，例如：\n- DOMAIN-SUFFIX,nas.lan,DIRECT"
+                  placeholder={'# 每行一条以 - 开头，支持任意已启用的区域/机场/服务策略组，例如：\n- DOMAIN-SUFFIX,example.com,🇭🇰 香港\n- DOMAIN-SUFFIX,dmm.co.jp,🇯🇵 日本'}
                 />
               ),
             },

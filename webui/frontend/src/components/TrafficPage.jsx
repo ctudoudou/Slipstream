@@ -55,6 +55,22 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
   const [policy, setPolicy] = useState('');
   const [activeOnly, setActiveOnly] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [regionPolicies, setRegionPolicies] = useState([]);
+
+  useEffect(() => {
+    if (!active) return;
+    (async () => {
+      try {
+        const res = await apiRequest('/api/rules/policies', { onUnauthorized });
+        if (res.ok && Array.isArray(res.data?.groups)) {
+          const rg = res.data.groups.find((g) => g.key === 'region');
+          setRegionPolicies((rg?.options || []).map((o) => o.value));
+        }
+      } catch (_) {
+        // ignore
+      }
+    })();
+  }, [active, onUnauthorized]);
 
   const fetchRecords = useCallback(
     async (silent = false) => {
@@ -272,6 +288,13 @@ export default function TrafficPage({ active, onQuickAddRule, onUnauthorized }) 
           ? [
               { key: 'DIRECT', label: '改为直连 (DIRECT)' },
               { key: 'Proxy', label: '改为代理 (Proxy)' },
+              ...(regionPolicies.length > 0
+                ? [
+                    { type: 'divider' },
+                    ...regionPolicies.map((rp) => ({ key: rp, label: `分流至 ${rp}` })),
+                  ]
+                : []),
+              { type: 'divider' },
               { key: 'AI', label: '分流至 AI 组' },
               { key: 'REJECT', label: '拦截屏蔽 (REJECT)', danger: true },
             ]

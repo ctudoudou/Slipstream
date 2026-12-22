@@ -784,6 +784,16 @@ caddy_redacted = server.render_caddyfile(db.get_ingress_config(), db.list_ingres
 assert "cf_secret_tok_123" not in caddy_redacted and "***CF_API_TOKEN***" in caddy_redacted
 caddy_fallback = server.render_caddyfile({"enabled": True, "tls_mode": "cloudflare", "cf_api_token": ""}, db.list_ingress_routes())
 assert "tls internal" in caddy_fallback
+
+# 测试动态策略目录（基础 + 区域 + 机场 + 服务组）与区域规则零警告校验
+pol_catalog = server.get_available_policies(db)
+assert "🇭🇰 香港" in pol_catalog["valid_names"] and "🇯🇵 日本" in pol_catalog["valid_names"]
+assert any(n.startswith("Auto-") for n in pol_catalog["valid_names"])
+val_region = server.validate_and_fix_rules(
+    "- DOMAIN-SUFFIX,example-hk.com,🇭🇰 香港\n- DOMAIN-SUFFIX,dmm.co.jp,🇯🇵 日本\n",
+    extra_valid_policies=pol_catalog["valid_names"],
+)
+assert val_region["valid"] is True and val_region["issue_count"] == 0, f"unexpected issues: {val_region['issues']}"
 PYEOF
   pass "webui/server.py SQLite 多机场、订阅解析、规则体检修复与命中预览全部通过"
 fi

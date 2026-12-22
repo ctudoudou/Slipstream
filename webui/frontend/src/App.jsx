@@ -565,6 +565,7 @@ export default function App() {
                 {mountedKeys.rules && (
                   <div style={{ display: activeKey === 'rules' ? 'block' : 'none' }}>
                     <RulesPage
+                      active={activeKey === 'rules'}
                       raw={draftCustomRules}
                       savedRaw={savedCustomRules}
                       onChangeRaw={setDraftCustomRules}
