@@ -43,6 +43,10 @@ services:
     profiles: ["ingress"]
     network_mode: host
     restart: unless-stopped
+    environment:
+      - HTTP_PROXY=http://127.0.0.1:${MIXED_PORT:-7890}
+      - HTTPS_PROXY=http://127.0.0.1:${MIXED_PORT:-7890}
+      - NO_PROXY=127.0.0.1,localhost,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,::1
     volumes:
       - ./runtime/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./runtime/caddy/data:/data

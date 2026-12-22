@@ -128,7 +128,8 @@ def render_caddyfile(cfg, routes, redact_token=False):
                 shown_token = "***CF_API_TOKEN***" if redact_token else cf_token
                 lines.append("    tls {")
                 lines.append("        dns cloudflare {}".format(shown_token))
-                lines.append("        resolvers 223.5.5.5 1.1.1.1")
+                lines.append("        resolvers 223.5.5.5 119.29.29.29")
+                lines.append("        propagation_timeout 2m")
                 lines.append("    }")
             else:
                 lines.append("    tls internal")
@@ -2207,6 +2208,20 @@ class AdminHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/ingress/logs":
+            try:
+                proc = subprocess.run(
+                    ["docker", "logs", "--tail", "80", "slipstream-caddy"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    universal_newlines=True,
+                    timeout=5,
+                )
+                self._send_json(200, {"ok": proc.returncode == 0, "output": proc.stdout or "暂无 Caddy 日志"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "output": "获取 Caddy 日志失败: {}".format(exc)})
+            return
+
         if path == "/api/ingress/root-ca":
             if not os.path.isfile(CADDY_ROOT_CA_PATH):
                 self._send_json(404, {"error": "本地 CA 根证书尚未生成（请先启用本地自签模式并应用配置）"})
@@ -2851,6 +2866,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             db = get_db()
             sync_ingress_export(db)
             rc1, out1, ms1 = run_script([os.path.join(ROOT_DIR, "scripts", "ingress-apply.sh")], timeout=180)
+            if rc1 != 0:
+                combined = "=== [1/2] 应用 Caddy 反代服务失败（已跳过 DNS 劫持以免影响原访问）===\n{}".format((out1 or "").strip())
+                db.record_audit_log("ingress_apply", False, ms1, combined)
+                self._send_json(500, {"ok": False, "caddy_ok": False, "dns_ok": False, "elapsed_ms": ms1, "output": combined})
+                return
             rc2, out2, ms2 = run_script([os.path.join(ROOT_DIR, "scripts", "update.sh"), "--skip-fetch"], timeout=120)
             ok = rc1 == 0 and rc2 == 0
             combined = "=== [1/2] 应用 Caddy 反代服务 ===\n{}\n=== [2/2] 同步 mihomo DNS 分流与直连规则 ===\n{}".format(

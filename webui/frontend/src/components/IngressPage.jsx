@@ -286,6 +286,17 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
     }
   };
 
+  const handleViewCaddyLogs = async () => {
+    try {
+      const res = await apiRequest('/api/ingress/logs', { onUnauthorized });
+      if (onLog) {
+        onLog('slipstream-caddy 实时运行日志（含证书签发状态）', res.data?.output || '暂无日志', Boolean(res.ok && res.data?.ok));
+      }
+    } catch (_) {
+      // handled
+    }
+  };
+
   const handleDownloadCa = async () => {
     try {
       const resp = await fetch('/api/ingress/root-ca', {
@@ -465,6 +476,9 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
                 下载本地 CA 根证书
               </Button>
             )}
+            <Button size="small" onClick={handleViewCaddyLogs}>
+              Caddy 日志
+            </Button>
             <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={loadIngress}>
               刷新
             </Button>
