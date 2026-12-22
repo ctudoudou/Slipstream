@@ -785,6 +785,17 @@ assert "cf_secret_tok_123" not in caddy_redacted and "***CF_API_TOKEN***" in cad
 caddy_fallback = server.render_caddyfile({"enabled": True, "tls_mode": "cloudflare", "cf_api_token": ""}, db.list_ingress_routes())
 assert "tls internal" in caddy_fallback
 
+# 测试 op.local 80 端口反代自动适配（继承 cloudflare 时自动降为 http:// 80 端口）与 mDNS 报文解析/构建
+r_op = db.create_ingress_route("op.local", "http://127.0.0.1:8081", tls_mode="inherit", note="控制台 80 端口")
+server.sync_ingress_export(db)
+caddy_with_op = open(os.path.join("${WS_SETUP}", "runtime", "caddy", "Caddyfile"), encoding="utf-8").read()
+assert "http://op.local {" in caddy_with_op and "reverse_proxy http://127.0.0.1:8081" in caddy_with_op
+# 构造标准 mDNS 查询报文测试 op.local 解析与响应
+mdns_q = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02op\x05local\x00\x00\x01\x00\x01"
+assert server._parse_mdns_query_names(mdns_q) == ["op.local"]
+mdns_r = server._build_mdns_response("op.local", "192.168.8.190")
+assert mdns_r[:4] == b"\x00\x00\x84\x00" and b"\xc0\xa8\x08\xbe" in mdns_r
+
 # 测试动态策略目录（基础 + 区域 + 机场 + 服务组）与区域规则零警告校验
 pol_catalog = server.get_available_policies(db)
 assert "🇭🇰 香港" in pol_catalog["valid_names"] and "🇯🇵 日本" in pol_catalog["valid_names"]
@@ -831,6 +842,8 @@ assert_contains "$multi_cfg" 'DST-PORT,6881-6889,DIRECT' "PT/BT 常用端口兜�
 assert_contains "$multi_cfg" '"router.bittorrent.com"' "PT/BT DHT 域名已加入 fake-ip-filter"
 assert_contains "$multi_cfg" '"kura.tdzero.com": 192.168.50.2' "内网反代域名自动注入 hosts 指向 Slipstream VM"
 assert_contains "$multi_cfg" 'DOMAIN,kura.tdzero.com,DIRECT' "内网反代域名自动注入最高优先级 DIRECT 规则"
+assert_contains "$multi_cfg" '"op.local": 192.168.50.2' "op.local 自动注入 hosts 指向 Slipstream VM"
+assert_contains "$multi_cfg" 'DOMAIN,op.local,DIRECT' "op.local 自动注入 DIRECT 规则"
 assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual 组汇总全部启用机场"
 
 # 8.6 验证含 & 参数的订阅链接写入 .env 后可被 bash load_env 完整读取（不被 & 截断）

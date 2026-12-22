@@ -8,6 +8,8 @@ import json
 import mimetypes
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -77,8 +79,16 @@ def sync_devices_export(db):
     return devs
 
 
+LOCAL_ONLY_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal", ".localhost")
+
+
+def is_local_only_domain(domain):
+    d = (domain or "").strip().lower().rstrip(".")
+    return any(d.endswith(sfx) for sfx in LOCAL_ONLY_SUFFIXES)
+
+
 def render_caddyfile(cfg, routes, redact_token=False):
-    """根据 SQLite 中的内网反代配置生成标准 Caddyfile（支持 Cloudflare DNS-01 / 本地内部 CA / HTTP）。"""
+    """根据 SQLite 中的内网反代配置生成标准 Caddyfile（支持 Cloudflare DNS-01 / 本地内部 CA / HTTP 80 端口）。"""
     lines = [
         "# Slipstream 内网域名反代配置（由 Web 控制台自动生成，请勿手动编辑）",
         "{",
@@ -105,6 +115,10 @@ def render_caddyfile(cfg, routes, redact_token=False):
             continue
         rmode = (r.get("tls_mode") or "inherit").strip()
         eff_mode = default_tls if rmode == "inherit" else rmode
+
+        # .local / .lan 等纯内网保留后缀无法签发公网 Let's Encrypt 证书，继承 cloudflare 时自动切为 HTTP 80 端口
+        if is_local_only_domain(dom) and eff_mode == "cloudflare":
+            eff_mode = "http"
 
         if eff_mode == "http":
             lines.append("http://{} {{".format(dom))
@@ -2181,6 +2195,11 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "routes": routes,
                     "vm_ip": vm_ip,
                     "effective_ip": (cfg.get("listen_ip") or "").strip() or vm_ip,
+                    "admin_port": env_data.get("ADMIN_PORT", "8081"),
+                    "webui_port": env_data.get("WEBUI_PORT", "8080"),
+                    "mdns_domains": [
+                        r["domain"] for r in routes if r.get("enabled") and r.get("domain", "").endswith(".local")
+                    ] if cfg.get("enabled") else [],
                     "caddy_status": caddy_status,
                     "root_ca_available": os.path.isfile(CADDY_ROOT_CA_PATH),
                     "caddyfile_preview": render_caddyfile(cfg, routes, redact_token=True),
@@ -3059,11 +3078,135 @@ class AdminHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Unknown API endpoint"})
 
 
+def _parse_mdns_query_names(packet):
+    """解析 mDNS (RFC 6762) 查询报文中的所有 A/ANY 域名。"""
+    if not packet or len(packet) < 12:
+        return []
+    flags, qdcount = struct.unpack("!HH", packet[2:6])
+    if flags & 0x8000:
+        return []
+    offset = 12
+    names = []
+    for _ in range(qdcount):
+        labels = []
+        jumped = False
+        orig_offset = offset
+        hops = 0
+        while offset < len(packet) and hops < 16:
+            length = packet[offset]
+            if length == 0:
+                offset += 1
+                break
+            if (length & 0xC0) == 0xC0:
+                if offset + 1 >= len(packet):
+                    return names
+                ptr = ((length & 0x3F) << 8) | packet[offset + 1]
+                if not jumped:
+                    orig_offset = offset + 2
+                    jumped = True
+                offset = ptr
+                hops += 1
+                continue
+            offset += 1
+            if offset + length > len(packet):
+                return names
+            labels.append(packet[offset : offset + length].decode("utf-8", errors="ignore"))
+            offset += length
+        if jumped:
+            offset = orig_offset
+        if offset + 4 > len(packet):
+            break
+        qtype, _qclass = struct.unpack("!HH", packet[offset : offset + 4])
+        offset += 4
+        if qtype in (1, 255) and labels:
+            names.append(".".join(labels).lower())
+    return names
+
+
+def _build_mdns_response(domain, ipv4, ttl=120):
+    """构造标准 mDNS A 记录应答报文，使 macOS / iOS / Linux 局域网直接解析 *.local 域名。"""
+    qname = b"".join(
+        bytes([len(p)]) + p.encode("ascii", errors="ignore")
+        for p in domain.strip(".").lower().split(".")
+        if p
+    ) + b"\x00"
+    header = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0)
+    rdata = socket.inet_aton(ipv4)
+    answer = qname + struct.pack("!HHIH", 1, 0x8001, int(ttl), 4) + rdata
+    return header + answer
+
+
+def _start_mdns_responder():
+    """后台监听 224.0.0.251:5353，自动响应已启用的 *.local 内网反代域名。"""
+    def _loop():
+        mcast_grp = "224.0.0.251"
+        mcast_port = 5353
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.bind(("", mcast_port))
+            mreq = struct.pack("4s4s", socket.inet_aton(mcast_grp), socket.inet_aton("0.0.0.0"))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        except Exception as exc:
+            sys.stderr.write("[slipstream-mdns] 监听 5353 跳过: {}\n".format(exc))
+            return
+
+        cache_ts = 0.0
+        local_domains = set()
+        target_ip = ""
+
+        while True:
+            try:
+                data, _addr = sock.recvfrom(2048)
+            except Exception:
+                time.sleep(0.5)
+                continue
+            now = time.monotonic()
+            if now - cache_ts > 5.0:
+                cache_ts = now
+                try:
+                    db = get_db()
+                    cfg = db.get_ingress_config()
+                    if cfg.get("enabled"):
+                        env_data = read_env_dict()
+                        vm_ip = (env_data.get("VM_STATIC_IP", "") or "").split("/", 1)[0].strip()
+                        target_ip = (cfg.get("listen_ip") or "").strip() or vm_ip
+                        local_domains = {
+                            r["domain"].lower()
+                            for r in db.list_ingress_routes()
+                            if r.get("enabled") and r.get("domain", "").lower().endswith(".local")
+                        }
+                    else:
+                        local_domains = set()
+                except Exception:
+                    pass
+            if not local_domains or not target_ip:
+                continue
+            for qname in _parse_mdns_query_names(data):
+                if qname in local_domains:
+                    try:
+                        resp = _build_mdns_response(qname, target_ip)
+                        sock.sendto(resp, (mcast_grp, mcast_port))
+                    except Exception:
+                        pass
+
+    t = threading.Thread(target=_loop, name="slipstream-mdns", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     env_data = read_env_dict()
     bind_host = os.environ.get("SLIPSTREAM_ADMIN_HOST", "0.0.0.0")
     port = int(os.environ.get("SLIPSTREAM_ADMIN_PORT", env_data.get("ADMIN_PORT", "8081")))
     _start_connection_collector(interval=3)
+    _start_mdns_responder()
     server = ThreadingHTTPServer((bind_host, port), AdminHandler)
     sys.stderr.write("[slipstream-admin] Listening on http://{}:{}\n".format(bind_host, port))
     try:

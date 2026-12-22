@@ -48,8 +48,13 @@ const ROUTE_TLS_OPTIONS = [
   { value: 'inherit', label: '跟随全局设置' },
   { value: 'cloudflare', label: 'Cloudflare DNS-01 真实证书' },
   { value: 'internal', label: '本地内部 CA 自签' },
-  { value: 'http', label: '仅 HTTP (80)' },
+  { value: 'http', label: '仅 HTTP (80 端口直达，推荐用于 .local / .lan)' },
 ];
+
+function isLocalOnlyDomain(dom) {
+  const d = (dom || '').trim().toLowerCase().replace(/\.$/, '');
+  return ['.local', '.lan', '.home.arpa', '.internal', '.localhost'].some((sfx) => d.endsWith(sfx));
+}
 
 export default function IngressPage({ active, onApplied, onLog, onUnauthorized }) {
   const [loading, setLoading] = useState(false);
@@ -68,6 +73,9 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
   const [routes, setRoutes] = useState([]);
   const [vmIp, setVmIp] = useState('');
   const [effectiveIp, setEffectiveIp] = useState('');
+  const [adminPort, setAdminPort] = useState('8081');
+  const [webuiPort, setWebuiPort] = useState('8080');
+  const [mdnsDomains, setMdnsDomains] = useState([]);
   const [caddyStatus, setCaddyStatus] = useState({ status: 'unknown' });
   const [rootCaAvailable, setRootCaAvailable] = useState(false);
   const [caddyPreview, setCaddyPreview] = useState('');
@@ -87,6 +95,9 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
         setRoutes(d.routes || []);
         setVmIp(d.vm_ip || '');
         setEffectiveIp(d.effective_ip || '');
+        setAdminPort(d.admin_port || '8081');
+        setWebuiPort(d.webui_port || '8080');
+        setMdnsDomains(d.mdns_domains || []);
         setCaddyStatus(d.caddy_status || { status: 'unknown' });
         setRootCaAvailable(Boolean(d.root_ca_available));
         setCaddyPreview(d.caddyfile_preview || '');
@@ -176,16 +187,16 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
     }
   };
 
-  const openAddModal = () => {
+  const openAddModal = (preset = null) => {
     setEditingRoute(null);
     form.resetFields();
     form.setFieldsValue({
-      domain: '',
-      upstream: '',
-      tls_mode: 'inherit',
+      domain: preset?.domain || '',
+      upstream: preset?.upstream || '',
+      tls_mode: preset?.tls_mode || 'inherit',
       insecure_skip_verify: false,
       enabled: true,
-      note: '',
+      note: preset?.note || '',
     });
     setModalOpen(true);
   };
@@ -314,7 +325,8 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
       title: '内网直达域名',
       dataIndex: 'domain',
       render: (dom, row) => {
-        const effMode = row.tls_mode === 'inherit' ? cfg.tls_mode : row.tls_mode;
+        let effMode = row.tls_mode === 'inherit' ? cfg.tls_mode : row.tls_mode;
+        if (isLocalOnlyDomain(dom) && effMode === 'cloudflare') effMode = 'http';
         const proto = effMode === 'http' ? 'http' : 'https';
         return (
           <Space direction="vertical" size={0}>
@@ -322,6 +334,7 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
               <a href={`${proto}://${dom}`} target="_blank" rel="noopener noreferrer">
                 <Text strong>{`${proto}://${dom}`}</Text> <LinkOutlined style={{ fontSize: 11 }} />
               </a>
+              {dom.endsWith('.local') && <Tag color="cyan" style={{ fontSize: 11 }}>mDNS + DNS</Tag>}
             </Space>
             {row.note ? (
               <Text type="secondary" style={{ fontSize: 12 }}>
@@ -345,9 +358,10 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
     {
       title: 'HTTPS 证书模式',
       dataIndex: 'tls_mode',
-      width: 170,
-      render: (mode) => {
-        const eff = mode === 'inherit' ? cfg.tls_mode : mode;
+      width: 180,
+      render: (mode, row) => {
+        let eff = mode === 'inherit' ? cfg.tls_mode : mode;
+        if (isLocalOnlyDomain(row.domain) && eff === 'cloudflare') eff = 'http';
         const suffix = mode === 'inherit' ? ' (全局)' : '';
         if (eff === 'cloudflare') {
           return cfg.cf_api_token_set ? (
@@ -357,7 +371,7 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
           );
         }
         if (eff === 'internal') return <Tag color="blue">本地内部 CA{suffix}</Tag>;
-        return <Tag>仅 HTTP{suffix}</Tag>;
+        return <Tag color="default">HTTP 80 端口{suffix}</Tag>;
       },
     },
     {
@@ -553,11 +567,46 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
 
       <Card
         className="slipstream-card-soft"
-        title="内网域名映射列表"
+        title={
+          <Space wrap>
+            <span>内网域名映射列表</span>
+            {mdnsDomains.length > 0 && (
+              <Tag color="cyan">内置 mDNS 广播中：{mdnsDomains.join(', ')}</Tag>
+            )}
+          </Space>
+        }
         extra={
-          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={openAddModal}>
-            添加域名映射
-          </Button>
+          <Space wrap>
+            <Button
+              size="small"
+              onClick={() =>
+                openAddModal({
+                  domain: 'op.local',
+                  upstream: `http://127.0.0.1:${adminPort}`,
+                  tls_mode: 'http',
+                  note: 'Slipstream 管理控制台（80 端口直达）',
+                })
+              }
+            >
+              + 控制台 op.local (80端口)
+            </Button>
+            <Button
+              size="small"
+              onClick={() =>
+                openAddModal({
+                  domain: 'xd.local',
+                  upstream: `http://127.0.0.1:${webuiPort}`,
+                  tls_mode: 'http',
+                  note: 'MetaCubeXD 面板（80 端口直达）',
+                })
+              }
+            >
+              + 面板 xd.local (80端口)
+            </Button>
+            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => openAddModal()}>
+              添加域名映射
+            </Button>
+          </Space>
         }
       >
         <Table
@@ -609,9 +658,17 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
           <Form.Item
             name="domain"
             label="公网/内网访问域名"
-            rules={[{ required: true, message: '请输入域名，如 kura.tdzero.com' }]}
+            rules={[{ required: true, message: '请输入域名，如 op.local 或 kura.tdzero.com' }]}
+            extra="支持 .local / .lan 等内网短域名（自动启用 HTTP 80 端口 + 内置 mDNS 广播，Mac / iPhone / Windows 免输端口直接访问）"
           >
-            <Input placeholder="例如 kura.tdzero.com" />
+            <Input
+              placeholder="例如 op.local 或 kura.tdzero.com"
+              onChange={(e) => {
+                if (isLocalOnlyDomain(e.target.value) && form.getFieldValue('tls_mode') === 'inherit') {
+                  form.setFieldsValue({ tls_mode: 'http' });
+                }
+              }}
+            />
           </Form.Item>
           <Form.Item
             name="upstream"
