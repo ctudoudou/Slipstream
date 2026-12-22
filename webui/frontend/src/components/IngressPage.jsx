@@ -458,7 +458,7 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
         showIcon
         icon={<CloudServerOutlined />}
         message="Cloudflare Tunnel 域名内网直达原理（Split-Horizon DNS + Caddy HTTPS 反代）"
-        description={`局域网设备访问已添加域名（如 https://kura.tdzero.com/）时，Slipstream DNS 会自动绕过 Fake-IP 与代理，将其直接解析至本机 ${effectiveIp || 'VM IP'}，再由内置 Caddy 在 443 端口终止 HTTPS 并直连转发到内网服务（如 192.168.8.7:8686）。在外部网络（5G/公司）访问时仍走 Cloudflare Tunnel，完全互不干扰。`}
+        description={`局域网设备访问已添加域名（如 https://app.example.com/）时，Slipstream DNS 会自动绕过 Fake-IP 与代理，将其直接解析至本机 ${effectiveIp || 'VM IP'}，再由内置 Caddy 在 443 端口终止 HTTPS 并直连转发到内网服务（如 192.168.1.10:8080）。在外部网络（5G/公司）访问时仍走 Cloudflare Tunnel，完全互不干扰。`}
       />
 
       <Card
@@ -630,7 +630,7 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
           dataSource={routes}
           columns={columns}
           pagination={false}
-          locale={{ emptyText: '暂无内网域名映射，点击右上角「添加域名映射」快速配置（如 kura.tdzero.com → 192.168.8.7:8686）' }}
+          locale={{ emptyText: '暂无内网域名映射，点击右上角「添加域名映射」快速配置（如 app.example.com → 192.168.1.10:8080）' }}
           scroll={{ x: 820 }}
         />
       </Card>
@@ -672,11 +672,11 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
           <Form.Item
             name="domain"
             label="公网/内网访问域名"
-            rules={[{ required: true, message: '请输入域名，如 op.local 或 kura.tdzero.com' }]}
+            rules={[{ required: true, message: '请输入域名，如 op.local 或 app.example.com' }]}
             extra="支持 .local / .lan 等内网短域名（自动启用 HTTP 80 端口 + 内置 mDNS 广播，Mac / iPhone / Windows 免输端口直接访问）"
           >
             <Input
-              placeholder="例如 op.local 或 kura.tdzero.com"
+              placeholder="例如 op.local 或 app.example.com"
               onChange={(e) => {
                 if (isLocalOnlyDomain(e.target.value) && form.getFieldValue('tls_mode') === 'inherit') {
                   form.setFieldsValue({ tls_mode: 'http' });
@@ -687,10 +687,10 @@ export default function IngressPage({ active, onApplied, onLog, onUnauthorized }
           <Form.Item
             name="upstream"
             label="内网服务目标地址"
-            rules={[{ required: true, message: '请输入内网地址，如 192.168.8.7:8686' }]}
+            rules={[{ required: true, message: '请输入内网地址，如 192.168.1.10:8080' }]}
             extra="直接填 IP:端口 会自动补全 http://；若上游本身是 HTTPS，请写 https://IP:端口"
           >
-            <Input placeholder="例如 192.168.8.7:8686 或 http://192.168.8.7:8686" />
+            <Input placeholder="例如 192.168.1.10:8080 或 http://192.168.1.10:8080" />
           </Form.Item>
           <Form.Item name="tls_mode" label="HTTPS 证书模式">
             <Select options={ROUTE_TLS_OPTIONS} />

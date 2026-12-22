@@ -194,11 +194,11 @@ def validate_ingress_route_payload(body, partial=False):
         dom = str(body.get("domain", "")).strip().lower()
         dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].split(":", 1)[0]
         if not dom or not re.match(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$", dom):
-            errors.append("请输入有效的域名（如 kura.tdzero.com）")
+            errors.append("请输入有效的域名（如 app.example.com）")
     if not partial or "upstream" in body:
         up = normalize_ingress_upstream(body.get("upstream", ""))
         if not up or not re.match(r"^https?://[A-Za-z0-9.\[\]:_-]+(?::\d{1,5})?$", up):
-            errors.append("请输入有效的内网目标地址（如 192.168.8.7:8686 或 http://192.168.8.7:8686）")
+            errors.append("请输入有效的内网目标地址（如 192.168.1.10:8080 或 http://192.168.1.10:8080）")
     if "tls_mode" in body:
         if str(body.get("tls_mode", "inherit")).strip() not in ("inherit", "cloudflare", "internal", "http"):
             errors.append("证书模式必须为 inherit / cloudflare / internal / http")

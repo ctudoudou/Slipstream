@@ -774,12 +774,12 @@ assert server.preview_rule_match("tracker.opentrackr.org", "")["policy"] == "DIR
 assert server.preview_rule_match("router.bittorrent.com", "")["policy"] == "DIRECT"
 
 # 测试内网域名反代 (Caddy + Split-Horizon DNS) SQLite CRUD、Caddyfile 生成与脱敏
-db.set_ingress_config({"enabled": True, "tls_mode": "cloudflare", "cf_api_token": "cf_secret_tok_123", "acme_email": "ops@tdzero.com"})
-r_kura = db.create_ingress_route("kura.tdzero.com", server.normalize_ingress_upstream("192.168.8.7:8686"), note="Kura 内网直达")
-assert r_kura["upstream"] == "http://192.168.8.7:8686"
+db.set_ingress_config({"enabled": True, "tls_mode": "cloudflare", "cf_api_token": "cf_secret_tok_123", "acme_email": "ops@example.com"})
+r_app = db.create_ingress_route("app.example.com", server.normalize_ingress_upstream("192.168.1.10:8080"), note="内网服务直达")
+assert r_app["upstream"] == "http://192.168.1.10:8080"
 server.sync_ingress_export(db)
 caddy_real = open(os.path.join("${WS_SETUP}", "runtime", "caddy", "Caddyfile"), encoding="utf-8").read()
-assert "dns cloudflare cf_secret_tok_123" in caddy_real and "reverse_proxy http://192.168.8.7:8686" in caddy_real
+assert "dns cloudflare cf_secret_tok_123" in caddy_real and "reverse_proxy http://192.168.1.10:8080" in caddy_real
 caddy_redacted = server.render_caddyfile(db.get_ingress_config(), db.list_ingress_routes(), redact_token=True)
 assert "cf_secret_tok_123" not in caddy_redacted and "***CF_API_TOKEN***" in caddy_redacted
 caddy_fallback = server.render_caddyfile({"enabled": True, "tls_mode": "cloudflare", "cf_api_token": ""}, db.list_ingress_routes())
@@ -840,8 +840,8 @@ assert_contains "$multi_cfg" 'SRC-IP-CIDR,192.168.8.50/32,🇸🇬 新加坡' "�
 assert_contains "$multi_cfg" 'DOMAIN-KEYWORD,tracker,DIRECT' "PT/BT Tracker 兜底直连规则正确注入"
 assert_contains "$multi_cfg" 'DST-PORT,6881-6889,DIRECT' "PT/BT 常用端口兜底直连规则正确注入"
 assert_contains "$multi_cfg" '"router.bittorrent.com"' "PT/BT DHT 域名已加入 fake-ip-filter"
-assert_contains "$multi_cfg" '"kura.tdzero.com": 192.168.50.2' "内网反代域名自动注入 hosts 指向 Slipstream VM"
-assert_contains "$multi_cfg" 'DOMAIN,kura.tdzero.com,DIRECT' "内网反代域名自动注入最高优先级 DIRECT 规则"
+assert_contains "$multi_cfg" '"app.example.com": 192.168.50.2' "内网反代域名自动注入 hosts 指向 Slipstream VM"
+assert_contains "$multi_cfg" 'DOMAIN,app.example.com,DIRECT' "内网反代域名自动注入最高优先级 DIRECT 规则"
 assert_contains "$multi_cfg" '"op.local": 192.168.50.2' "op.local 自动注入 hosts 指向 Slipstream VM"
 assert_contains "$multi_cfg" 'DOMAIN,op.local,DIRECT' "op.local 自动注入 DIRECT 规则"
 assert_contains "$multi_cfg" 'use: [sub_1, sub_2]' "多机场 Manual 组汇总全部启用机场"

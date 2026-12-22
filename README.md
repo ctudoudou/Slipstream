@@ -1,26 +1,43 @@
 # Slipstream
 
-面向 Debian 虚拟机（如 Unraid / PVE VM）的容器化 **mihomo 旁路由（透明网关）** 部署与自动化运维方案。
+[![Release](https://img.shields.io/github/v/release/ctudoudou/Slipstream?style=flat-square&color=1677ff)](https://github.com/ctudoudou/Slipstream/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/ctudoudou/Slipstream/ci.yml?style=flat-square&label=tests)](https://github.com/ctudoudou/Slipstream/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 
-核心目标：**配置变更零风险、国内解析防雪崩、海外链路自愈、故障可观测与一键救砖。**
+面向 Debian 虚拟机（Unraid / PVE / ESXi）的容器化 **mihomo 透明旁路由网关**、**内网 HTTPS 反代** 与 **一体化可视化运维平台**。
+
+核心理念：**零外部运行依赖、配置变更零风险、国内解析防雪崩、海外链路自愈、内网域名免绕公网直达。**
 
 ---
 
 ## 核心特性
 
-- **内置轻量 Web 管理控制台 (`webui/server.py`, 默认端口 `8081`)**：零外部依赖，浏览器直接配置主/备机场订阅、拉取代理、自定义规则、告警通道，支持一键同步、一键回滚与版本更新检查。
-- **免 vim 极简命令行配置 (`scripts/setup.sh`)**：支持交互向导与单行命令参数配置，自动探测网卡 IP/网关并生成随机 `API_SECRET`，支持**先启动、后在 Web 页面填写机场订阅**。
-- **自动检查更新 (`scripts/check-update.sh`)**：每日自动检测 Slipstream Releases 与 `mihomo` 内核新版本，去重推送告警并在 Web 控制台与 `status.sh` 展示。
-- **双容器精简架构**：`mihomo`（`host` 网络 + TUN 透明代理 + fake-ip DNS）搭配 `metacubexd` WebUI，日志自动轮转，容器内置健康检查。
-- **安全原子更新流水线 (`scripts/update.sh`)**：
-  - 独立 staging 目录渲染模板与拉取订阅/规则集；
-  - 通过 `docker run --rm --network none mihomo -t` 离线静态预检，校验不通过直接拦截，现网配置零影响；
-  - 自动轮转保留最近 5 份历史配置，API 热重载失败时自动回滚并告警。
-- **两级健康巡检与自愈闭环 (`scripts/healthcheck.sh`)**：
-  - **DNS 防雪崩检查**：每 2 分钟拨测本机 53 端口国内域名（`fake-ip-filter` 内），异常时按冷却策略自动重启核心容器；
-  - **代理出站自愈**：连续失败达到阈值后，自动在主/备订阅策略组（`Auto-Primary` / `Auto-Backup`）间切换或触发重新测速，并支持告警去重与恢复通知。
-- **多渠道告警 (`scripts/lib/notify.sh`)**：内置 Telegram（先走本地代理再回退直连）、Bark、Webhook（自动适配飞书、企业微信、钉钉及通用 JSON）。
-- **一键 VM 初始化与救砖保护 (`scripts/init-vm.sh`)**：自动配置内核转发/BBR、释放 53 端口、安装 Docker、部署 systemd 定时任务、写入静态 IP 并备份 `/etc/network/interfaces.orig-dhcp`。
+### 1. 现代化 Web 管理控制台（Ant Design v5 + Python 3 零依赖 + SQLite）
+- **零外部运行时依赖**：后端 `webui/server.py` 仅使用 Python 3 标准库 + SQLite（`runtime/slipstream.db`）+ Gzip 压缩，前端产物预编译随仓库与离线包发布，Debian VM 无需安装 Node.js 或 pip 包。
+- **状态总览与审计**：实时展示容器健康、策略组一键切换、即时 DNS/代理延迟拨测、最近操作审计日志与一键自更新。
+- **多机场订阅管理**：SQLite 持久化支持任意数量机场，内置订阅内容校验、节点协议统计、耗时测速、流量信息解析与优先级排序。
+
+### 2. 精细化分流、节点画像与智能路径竞速
+- **节点画像与解锁矩阵**：自动识别节点地区、家宽/机房 IP 类型、IPLC/IEPL/CN2 专线属性与流量倍率，支持真实出口 IP/ISP 探测与 AI/流媒体解锁检测。
+- **多维区域组与业务服务分流**：预置香港、日本、新加坡、美国、台湾、欧洲等区域策略组，支持按机场来源、IP 类型、线路类型、倍率上限筛选；预置 AI / YouTube / Netflix / Telegram / GitHub / Google / Apple 分流。
+- **自定义规则可视化编辑与体检修复**：支持基础策略、`🇭🇰 香港` / `🇯🇵 日本` 等区域转发组、机场自动组与业务服务组分组搜索选择，表格行内一键切换策略，内置规则体检修复与命中预览。
+- **智能路径竞速建模（省流优先）**：对灰区域名并发实测直连 vs 多区域代理 TTFB 与可用率，按成本感知评分模型自动判断「是否需要走机场」，支持一键采纳优化规则。
+- **内置 PT/BT 兜底直连**：内置 Tracker/DHT 域名、`fake-ip-filter` 与常用端口兜底直连规则，防止 P2P 流量误走机场。
+
+### 3. 内网域名反代与免端口访问（Split-Horizon DNS + Caddy + mDNS）
+- **Cloudflare Tunnel 域名内网直达**：内置按需启停的 `slipstream-caddy`（集成 `caddy-dns/cloudflare`），支持 **Cloudflare DNS-01 自动签发真实 Let's Encrypt HTTPS 证书**（通过本机代理稳定签发，内网转发走 `NO_PROXY` 直连），无 Token 时自动降级本地内部 CA 并支持网页一键下载根证书。
+- **自动 Split-Horizon DNS 联动**：启用反代域名后自动注入 mihomo `hosts`、`fake-ip-filter` 与最高优先级 `DIRECT` 规则，局域网内直达本地服务，外网仍走 Cloudflare Tunnel。
+- **`.local` 80 端口与内置 mDNS 广播**：一键配置 `http://op.local`（Slipstream 控制台）与 `http://xd.local`（MetaCubeXD 面板），后台零依赖 mDNS 广播器自动响应 `224.0.0.251:5353`，macOS / iPhone / Windows / Android 局域网免端口直达。
+
+### 4. DNS 优化、流量透视与局域网设备守护
+- **原生 DNS 优化与去广告**：ARC 缓存算法、加密 DoH/DoQ 上游、内网静态 Hosts、自定义 Fake-IP 排除白名单与 `.mrs` 规则集去广告。
+- **代理记录与流量分析**：自动采集并留存最近 500 条代理连接，按服务商（Google / Apple / AI / GitHub / YouTube 等）、Top 网站、来源设备与节点聚合流量，支持代理记录行内一键改分流（含区域组）。
+- **设备管理、流量哨兵与 Tailscale**：局域网设备自动发现、别名标注与设备级 `SRC-IP-CIDR` 专属分流；内置异常流量哨兵告警与 Tailscale Exit Node 远程回家管理。
+
+### 5. 生产级运维、离线部署与一键自愈
+- **原子更新与离线预检 (`scripts/update.sh`)**：独立 staging 目录渲染，经 `docker run --rm --network none mihomo -t` 静态预检通过后原子替换，自动保留 5 份历史备份并在热重载失败时自动回滚。
+- **两级健康巡检 (`scripts/healthcheck.sh`)**：每 2 分钟检查本机 53 端口 DNS 与代理出站连通性，支持重启冷却防震荡与主备机场自动切换。
+- **中国大陆离线 Zip 流水线 (`scripts/pack-release.sh`)**：GitHub Actions 自动构建包含离线镜像与 `.mrs` 规则集的 `amd64` / `arm64` 部署包，配合 `scripts/self-update.sh` 支持保留配置与数据库的一键自更新。
 
 ---
 
@@ -29,26 +46,35 @@
 ```text
 Slipstream/
 ├── .env.example                    # 环境变量模板
-├── docker-compose.yml              # slipstream-core (mihomo) + slipstream-ui (metacubexd)
+├── docker-compose.yml              # slipstream-core (mihomo) + slipstream-ui + slipstream-caddy (profile)
+├── VERSION                         # 当前版本号
 ├── config/
-│   ├── config.template.yaml        # mihomo 配置模板（TUN / fake-ip / 主备策略组 / mrs 规则集）
+│   ├── config.template.yaml        # mihomo 配置模板（TUN / fake-ip / PT&BT 兜底 / mrs 规则集）
 │   └── custom-rules.yaml           # 用户高优先级自定义规则
+├── webui/
+│   ├── server.py                   # 零依赖 Python 3 管理后端 + mDNS 广播器 + 连接采集器
+│   ├── db.py                       # SQLite 数据模型与持久化层
+│   ├── frontend/                   # React + Ant Design v5 源码
+│   └── dist/                       # 预编译前端静态产物（零 Node.js 部署）
 ├── scripts/
+│   ├── setup.sh                    # 免 vim 命令行配置向导
 │   ├── init-vm.sh                  # Debian VM 一键初始化脚本
-│   ├── update.sh                   # 订阅与规则集同步、预检、原子更新与热重载
+│   ├── update.sh                   # 模板渲染、订阅/规则集同步、预检、原子更新与热重载
+│   ├── ingress-apply.sh            # 内网反代 Caddy 容器启停与热重载
 │   ├── healthcheck.sh              # 健康检查与自愈脚本
 │   ├── status.sh                   # 运行状态与连通性一键诊断
 │   ├── rollback.sh                 # 历史配置备份查看与手动回滚
+│   ├── check-update.sh             # Slipstream 与 mihomo 版本更新检查
+│   ├── self-update.sh              # 保留数据的一键自更新脚本
+│   ├── tailscale-setup.sh          # Tailscale 远程回家 / Exit Node 管理
 │   ├── pack-release.sh             # 生成自带离线镜像与规则集的 zip 部署包
 │   └── lib/
 │       ├── common.sh               # 公共日志、环境加载、参数校验与排他锁
-│       └── notify.sh               # 多渠道告警通知模块
-├── systemd/
-│   ├── slipstream-health.{service,timer}   # 每 2 分钟执行健康检查
-│   └── slipstream-update.{service,timer}   # 每 6 小时同步订阅与规则集
+│       └── notify.sh               # 多渠道告警通知模块（Telegram / Bark / Webhook）
+├── systemd/                        # systemd 服务与定时器（admin / health / update / check-update）
 ├── tests/
-│   └── test_suite.sh               # 离线单元测试与端到端模拟测试套件
-└── runtime/                        # 运行时目录（git 忽略，存放 config.yaml/backups/providers/ruleset）
+│   └── test_suite.sh               # 离线单元测试与端到端模拟测试套件（100+ 用例）
+└── runtime/                        # 运行时目录（git 忽略，存放 slipstream.db / config.yaml / caddy 等）
 ```
 
 ---
@@ -56,170 +82,119 @@ Slipstream/
 ## 快速部署
 
 ### 1. 环境准备
+- 推荐系统：**Debian 12 (Bookworm)** 最小化安装 VM（建议 2 vCPU / 1–2 GB RAM，网卡桥接模式）。
+- 提前在主路由规划一个避开 DHCP 地址池的静态 IP（如 `192.168.1.2/24`）。
 
-- 推荐系统：**Debian 12 (Bookworm)** 最小化安装 VM（建议 2 vCPU / 1–2 GB RAM，网卡模式为桥接 `br0`）。
-- 提前在主路由规划一个避开 DHCP 地址池的静态 IP（例如 `192.168.1.2/24`）。
-
-### 2. 免 vim 命令行一键配置并启动
-
-无需手动 `vim`/`nano` 编辑 `.env`，直接使用 `scripts/setup.sh`：
+### 2. 免 vim 一键配置并启动
 
 ```bash
-# 方式 1：交互式向导（自动探测当前 IP/网关、自动生成 API_SECRET，一路回车即可，机场订阅可先留空）
+# 方式 1：交互式向导（自动探测当前 IP/网关与随机 API_SECRET，机场订阅可先留空）
 sudo ./scripts/setup.sh
 
-# 方式 2：单行命令直接配置并部署（先启动，随后到 Web 管理控制台填写机场订阅）
+# 方式 2：单行命令快速部署（启动后在 Web 控制台填写机场订阅）
 sudo ./scripts/setup.sh --ip 192.168.1.2/24 --gateway 192.168.1.1 --yes --apply
 
 # 方式 3：直接带入机场订阅一步到位
 sudo ./scripts/setup.sh --ip 192.168.1.2/24 --gateway 192.168.1.1 --sub "https://example.com/sub" --yes --apply
 ```
 
-> 执行完成后会打印自动生成的 `API_SECRET` 与管理控制台地址。核对 `/etc/network/interfaces` 无误后执行 `sudo reboot` 使静态 IP 生效。
+核对 `/etc/network/interfaces` 无误后执行 `sudo reboot` 使静态 IP 生效。
 
 <details>
-<summary>完整 .env 参数说明（如需手动微调）</summary>
+<summary>完整 .env 参数说明</summary>
 
 | 变量 | 说明 | 示例 |
 | :--- | :--- | :--- |
 | `VM_STATIC_IP` | VM 静态 IP（CIDR 格式，避开主路由 DHCP 池） | `192.168.1.2/24` |
 | `VM_GATEWAY` | 主路由 LAN IP | `192.168.1.1` |
 | `VM_HOST_DNS` | VM 自身解析用 DNS（**严禁填 `127.0.0.1`**，确保代理崩溃时 VM 仍能自救） | `223.5.5.5` |
-| `API_SECRET` | mihomo 与管理控制台共用强密钥（`setup.sh` 会自动生成） | `openssl rand -hex 16` |
+| `API_SECRET` | mihomo 与管理控制台共用强密钥（`setup.sh` 自动生成） | `openssl rand -hex 16` |
 | `ADMIN_PORT` | Slipstream Web 管理控制台端口 | `8081` |
-| `WEBUI_PORT` | metacubexd 节点面板端口 | `8080` |
-| `SUB_URL_PRIMARY` | 主机场订阅链接（初次可留空，启动后在 Web 控制台填写） | `https://...` |
-| `SUB_URL_BACKUP` | 备用机场订阅链接（可选，配置后自动启用 `Auto-Backup` 主备自愈） | 留空或 `https://...` |
-| `DOCKER_APT_MIRROR` | Docker CE APT 安装源（中国大陆默认阿里云镜像；海外可改为 `https://download.docker.com`） | `https://mirrors.aliyun.com/docker-ce` |
+| `WEBUI_PORT` | MetaCubeXD 节点面板端口 | `8080` |
+| `CADDY_IMAGE` | 内网反代容器镜像（含 Cloudflare DNS-01 插件） | `ghcr.io/caddybuilds/caddy-cloudflare:latest` |
+| `DOCKER_APT_MIRROR` | Docker CE APT 安装源（大陆默认阿里云镜像） | `https://mirrors.aliyun.com/docker-ce` |
 | `SUB_FETCH_MODE` | 订阅/规则集拉取方式：`auto` / `direct` / `proxy` | `auto` |
 | `SUB_FETCH_PROXY` | 拉取用外部代理（可选） | `http://192.168.1.10:7890` |
-| `UPDATE_CHECK_REPO` | 自动更新检查的 GitHub 仓库 | `ctudoudou/Slipstream` |
+| `RULESET_BASE` | 规则集下载前缀（GitHub 不通时自动回退 jsDelivr） | `https://raw.githubusercontent.com/...` |
+| `UPDATE_CHECK_REPO` | 自动更新检查仓库 | `ctudoudou/Slipstream` |
+| `AUTO_UPDATE_ENABLE` | 发现新版本后是否每日自动静默更新（`true` / `false`） | `false` |
 | `NOTIFY_TYPE` | 告警渠道：`none` / `telegram` / `bark` / `webhook` | `bark` |
 
 </details>
 
-### 3. 在 Web 页面配置机场与管理服务
-
-- **Slipstream 管理控制台**：浏览器打开 `http://<VM_STATIC_IP>:8081`（使用 `API_SECRET` 登录）
-  - 在「机场订阅」页填写主/备机场订阅链接，点击「保存并生效」即可自动完成预检与热重载；
-  - 支持在线编辑自定义规则、配置告警通知、一键回滚历史配置、一键检查版本更新。
-- **metacubexd 节点面板**：浏览器打开 `http://<VM_STATIC_IP>:8080`（或从管理控制台右上角一键跳转），填入后端 `http://<VM_STATIC_IP>:9090` 与 `API_SECRET` 即可切换节点、测速与查看实时流量。
-
-### 4. 配置局域网设备 / 主路由接入
-
-重启后通过新静态 IP 登录 VM，确认状态正常后，按需选择以下两种接入方式之一：
-
-- **单设备测试（推荐先验证）**：在手机/电脑上手动将网关与 DNS 均设为 `<VM_STATIC_IP>`（如 `192.168.1.2`）。
-- **全屋透明代理**：在主路由 DHCP 设置中，将默认网关与主 DNS 均指向 `<VM_STATIC_IP>`。
-  - 若开启 `IPV6_ENABLE=true`，请确认主路由已通过 RA/DHCPv6 正确分配路由/DNS，否则建议保持 `IPV6_ENABLE=false`。
-
-### 5. 访问 WebUI 面板
-
-浏览器访问 `http://<VM_STATIC_IP>:<WEBUI_PORT>`（默认 `8080`），在 metacubexd 中填入：
-- **后端地址**：`http://<VM_STATIC_IP>:<API_PORT>`（默认 `9090`）
-- **Secret**：`.env` 中的 `API_SECRET`
+### 3. 登录 Web 控制台与接入局域网
+- **Slipstream 管理控制台**：`http://<VM_STATIC_IP>:8081`（使用 `API_SECRET` 登录；启用「内网反代」后也可直接通过 `http://op.local` 80 端口访问）
+- **MetaCubeXD 面板**：`http://<VM_STATIC_IP>:8080`（或通过 `http://xd.local`），后端填 `http://<VM_STATIC_IP>:9090` 与 `API_SECRET`
+- **设备接入**：先在单台设备上将网关与 DNS 设为 `<VM_STATIC_IP>` 验证无误后，再在主路由 DHCP 中统一下发。
 
 ---
 
-## 中国大陆网络离线 Zip 部署指南（推荐）
+## 中国大陆网络离线 Zip 部署指南
 
-如果目标 Debian VM 位于中国大陆纯直连网络（无法直连 Docker Hub / GHCR / GitHub），可在任意可访问外网的电脑（macOS / Linux）上先打一个自带离线镜像与规则集的 zip 包，再上传至 VM 解压部署：
-
-### 1. 获取离线部署 zip 包（两种方式任选）
-
-- **方式 A（推荐）：直接从 GitHub Releases 下载**
-  - 在仓库页面进入 **Releases**，下载对应架构的 `slipstream-bundle-amd64.zip`（或 `arm64`）及 `SHA256SUMS.txt`；
-  - 推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）或在 GitHub Actions 手动运行 **Build & Publish Offline Release** 即可自动云端打包并更新 Release。
-
-- **方式 B：在本地有外网环境的电脑自行打包**
+1. 从 [GitHub Releases](https://github.com/ctudoudou/Slipstream/releases) 下载对应架构的 `slipstream-bundle-amd64.zip`（或 `arm64`），或在可访问外网的机器上本地执行 `./scripts/pack-release.sh` 打包。
+2. 上传至 Debian VM 解压初始化：
 
 ```bash
-# 默认按 linux/amd64 拉取镜像并下载 6 个 .mrs 规则集，输出到 dist/slipstream-bundle-amd64.zip
-./scripts/pack-release.sh
-
-# 如目标 VM 为 ARM64，或希望一并打入已下载的主订阅（可选）：
-./scripts/pack-release.sh --platform linux/arm64 --primary-sub ./primary.yaml
-```
-
-> 打包过程会自动排除 `.env`、`.git` 与 `runtime/`，不会泄露敏感配置。
-
-### 2. 上传至 Debian VM 并解压初始化
-
-```bash
-scp dist/slipstream-bundle-amd64.zip <user>@<vm-ip>:/tmp/
-ssh <user>@<vm-ip>
-
 sudo apt-get update && sudo apt-get install -y unzip
 sudo unzip /tmp/slipstream-bundle-amd64.zip -d /opt
 cd /opt/slipstream
-
-# 免 vim，一条命令配置静态 IP 并自动走国内源安装 Docker、加载离线镜像与规则集：
 sudo ./scripts/setup.sh --ip 192.168.1.2/24 --gateway 192.168.1.1 --yes --apply
-# 启动后打开 http://192.168.1.2:8081 在网页中填写机场订阅即可！
 ```
-
-核对 `/etc/network/interfaces` 无误后执行 `sudo reboot` 即可。
 
 ---
 
 ## 日常运维命令
 
 ```bash
-# 1. 查看整体运行状态（容器、策略组、即时 DNS/代理探测、定时任务、历史备份）
+# 查看运行状态与即时连通性诊断
 ./scripts/status.sh
-./scripts/status.sh --no-probe          # 跳过网络探测，快速查看本地状态
+./scripts/status.sh --no-probe
 
-# 2. 手动更新订阅与规则集（自动预检与热重载）
+# 手动同步订阅与规则集 / 快速热重载自定义规则
 sudo ./scripts/update.sh
-sudo ./scripts/update.sh --force        # 强制重载配置
-sudo ./scripts/update.sh --skip-fetch   # 仅修改 custom-rules.yaml 后快速生效
+sudo ./scripts/update.sh --skip-fetch
 
-# 3. 查看或手动回滚历史配置
-./scripts/rollback.sh --list            # 列出所有历史备份
-sudo ./scripts/rollback.sh --dry-run 1  # 仅对第 1 份备份执行 mihomo -t 预检
-sudo ./scripts/rollback.sh 1            # 回滚至最新备份并热重载
+# 历史配置备份查看与回滚
+./scripts/rollback.sh --list
+sudo ./scripts/rollback.sh 1
 
-# 4. 测试告警通知通道
-./scripts/lib/notify.sh info "测试通知" "Slipstream 告警通道连通性测试"
-
-# 5. 手动检查 Slipstream 与 mihomo 版本更新
+# 检查版本更新与一键自更新（自动保留 .env / SQLite / 自定义规则）
 ./scripts/check-update.sh
+sudo ./scripts/self-update.sh
 
-# 6. 通过命令行修改单个配置项并热重载（免编辑文件）
-sudo ./scripts/setup.sh --sub "https://new-airport.example/sub" --yes --reload
-
-# 7. 查看 systemd 服务、定时任务与日志
+# 查看服务与定时任务日志
 systemctl status slipstream-admin.service
 systemctl list-timers 'slipstream-*'
-journalctl -u slipstream-health.service -n 50 --no-pager
-journalctl -u slipstream-update.service -n 50 --no-pager
-```
-
----
-
-## 自定义规则
-
-编辑 [config/custom-rules.yaml](config/custom-rules.yaml)，每行一条以 `- ` 开头（自动注入到 `rules:` 最高优先级位置），保存后执行：
-
-```bash
-sudo ./scripts/update.sh --skip-fetch
 ```
 
 ---
 
 ## 故障排查与救砖
 
-1. **静态 IP 写错导致 SSH 失联**：
-   通过宿主机（如 Unraid / PVE）的 VNC 控制台登录 VM，执行还原：
+1. **静态 IP 写错导致 SSH 失联**：通过宿主机 VNC 控制台登录 VM 执行：
    ```bash
    sudo cp /etc/network/interfaces.orig-dhcp /etc/network/interfaces && sudo reboot
    ```
-2. **容器启动失败或 53 端口被占用**：
+2. **容器异常或 53 / 80 / 443 端口占用**：
    ```bash
-   sudo ss -tulnp | grep ':53 '
+   sudo ss -tulnp | grep -E ':(53|80|443) '
    docker compose logs --tail=100 slipstream-core
+   docker logs --tail=50 slipstream-caddy
    ```
-3. **测试套件验证（开发/修改脚本后）**：
-   ```bash
-   bash tests/test_suite.sh
-   ```
+
+---
+
+## 开发与测试
+
+```bash
+# 前端开发 / 构建（产出至 webui/dist/）
+npm --prefix webui/frontend install
+npm --prefix webui/frontend run build
+
+# 运行完整离线测试套件（Shell 语法、配置渲染、回滚、自愈、SQLite 与 Web API）
+bash tests/test_suite.sh
+```
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。
