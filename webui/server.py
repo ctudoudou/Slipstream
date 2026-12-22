@@ -34,6 +34,10 @@ SUBSCRIPTIONS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "subscriptions.json"
 ROUTING_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "routing.json")
 DNS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "dns.json")
 DEVICES_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "devices.json")
+INGRESS_JSON_FILE = os.path.join(ROOT_DIR, "runtime", "ingress.json")
+CADDY_DIR = os.path.join(ROOT_DIR, "runtime", "caddy")
+CADDYFILE_PATH = os.path.join(CADDY_DIR, "Caddyfile")
+CADDY_ROOT_CA_PATH = os.path.join(CADDY_DIR, "data", "caddy", "pki", "authorities", "local", "root.crt")
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
 DIST_DIR = os.path.join(WEBUI_DIR, "dist")
 FALLBACK_INDEX_HTML = os.path.join(WEBUI_DIR, "index.html")
@@ -57,6 +61,7 @@ def get_db():
         sync_routing_export(_DB_INSTANCE)
         sync_dns_export(_DB_INSTANCE)
         sync_devices_export(_DB_INSTANCE)
+        sync_ingress_export(_DB_INSTANCE)
     return _DB_INSTANCE
 
 
@@ -70,6 +75,159 @@ def sync_devices_export(db):
     os.chmod(tmp_path, 0o600)
     os.replace(tmp_path, DEVICES_JSON_FILE)
     return devs
+
+
+def render_caddyfile(cfg, routes, redact_token=False):
+    """根据 SQLite 中的内网反代配置生成标准 Caddyfile（支持 Cloudflare DNS-01 / 本地内部 CA / HTTP）。"""
+    lines = [
+        "# Slipstream 内网域名反代配置（由 Web 控制台自动生成，请勿手动编辑）",
+        "{",
+        "    admin localhost:2019",
+    ]
+    email = (cfg.get("acme_email") or "").strip()
+    if email:
+        lines.append("    email {}".format(email))
+    lines.append("}")
+    lines.append("")
+
+    default_tls = (cfg.get("tls_mode") or "cloudflare").strip()
+    cf_token = (cfg.get("cf_api_token") or "").strip()
+    enabled_routes = [r for r in (routes or []) if r.get("enabled")]
+
+    if not enabled_routes:
+        lines.append("# 当前暂无启用的内网反代域名")
+        return "\n".join(lines) + "\n"
+
+    for r in enabled_routes:
+        dom = (r.get("domain") or "").strip().lower()
+        upstream = (r.get("upstream") or "").strip()
+        if not dom or not upstream:
+            continue
+        rmode = (r.get("tls_mode") or "inherit").strip()
+        eff_mode = default_tls if rmode == "inherit" else rmode
+
+        if eff_mode == "http":
+            lines.append("http://{} {{".format(dom))
+        else:
+            lines.append("{} {{".format(dom))
+            if eff_mode == "cloudflare" and cf_token:
+                shown_token = "***CF_API_TOKEN***" if redact_token else cf_token
+                lines.append("    tls {")
+                lines.append("        dns cloudflare {}".format(shown_token))
+                lines.append("        resolvers 223.5.5.5 1.1.1.1")
+                lines.append("    }")
+            else:
+                lines.append("    tls internal")
+
+        if r.get("insecure_skip_verify"):
+            lines.append("    reverse_proxy {} {{".format(upstream))
+            lines.append("        transport http {")
+            lines.append("            tls_insecure_skip_verify")
+            lines.append("        }")
+            lines.append("    }")
+        else:
+            lines.append("    reverse_proxy {}".format(upstream))
+        lines.append("}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def sync_ingress_export(db):
+    """将内网反代配置原子导出为 runtime/ingress.json 与 runtime/caddy/Caddyfile。"""
+    cfg = db.get_ingress_config()
+    routes = db.list_ingress_routes()
+    payload = {
+        "config": {
+            "enabled": bool(cfg.get("enabled")),
+            "tls_mode": cfg.get("tls_mode", "cloudflare"),
+            "listen_ip": cfg.get("listen_ip", ""),
+            "acme_email": cfg.get("acme_email", ""),
+            "has_cf_token": bool((cfg.get("cf_api_token") or "").strip()),
+        },
+        "routes": routes,
+    }
+    os.makedirs(os.path.dirname(INGRESS_JSON_FILE), exist_ok=True)
+    tmp_json = "{}.tmp.{}".format(INGRESS_JSON_FILE, os.getpid())
+    with open(tmp_json, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp_json, 0o600)
+    os.replace(tmp_json, INGRESS_JSON_FILE)
+
+    os.makedirs(CADDY_DIR, exist_ok=True)
+    caddy_text = render_caddyfile(cfg, routes, redact_token=False)
+    tmp_cf = "{}.tmp.{}".format(CADDYFILE_PATH, os.getpid())
+    with open(tmp_cf, "w", encoding="utf-8") as fh:
+        fh.write(caddy_text)
+    os.chmod(tmp_cf, 0o600)
+    os.replace(tmp_cf, CADDYFILE_PATH)
+    return payload
+
+
+def normalize_ingress_upstream(raw):
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if not re.match(r"^https?://", val, re.IGNORECASE):
+        val = "http://" + val
+    return val.rstrip("/")
+
+
+def validate_ingress_route_payload(body, partial=False):
+    errors = []
+    if not partial or "domain" in body:
+        dom = str(body.get("domain", "")).strip().lower()
+        dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].split(":", 1)[0]
+        if not dom or not re.match(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$", dom):
+            errors.append("请输入有效的域名（如 kura.tdzero.com）")
+    if not partial or "upstream" in body:
+        up = normalize_ingress_upstream(body.get("upstream", ""))
+        if not up or not re.match(r"^https?://[A-Za-z0-9.\[\]:_-]+(?::\d{1,5})?$", up):
+            errors.append("请输入有效的内网目标地址（如 192.168.8.7:8686 或 http://192.168.8.7:8686）")
+    if "tls_mode" in body:
+        if str(body.get("tls_mode", "inherit")).strip() not in ("inherit", "cloudflare", "internal", "http"):
+            errors.append("证书模式必须为 inherit / cloudflare / internal / http")
+    return errors
+
+
+def test_ingress_upstream(upstream):
+    target = normalize_ingress_upstream(upstream)
+    if not target:
+        return {"ok": False, "error": "上游地址不能为空", "elapsed_ms": 0}
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [
+                "curl",
+                "-sS",
+                "-k",
+                "--connect-timeout",
+                "4",
+                "--max-time",
+                "8",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                target,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=10,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        code = (proc.stdout or "").strip() or "000"
+        ok = proc.returncode == 0 and code != "000"
+        return {
+            "ok": ok,
+            "target": target,
+            "http_code": code,
+            "elapsed_ms": elapsed_ms,
+            "error": "" if ok else ((proc.stderr or "").strip()[:160] or "无法连接到上游目标"),
+        }
+    except Exception as exc:
+        return {"ok": False, "target": target, "http_code": "000", "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
 
 
 def read_arp_mac_map():
@@ -1910,6 +2068,45 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, overview)
             return
 
+        if path == "/api/ingress":
+            db = get_db()
+            env_data = read_env_dict()
+            cfg = db.get_ingress_config()
+            routes = db.list_ingress_routes()
+            vm_ip = (env_data.get("VM_STATIC_IP", "") or "").split("/", 1)[0].strip()
+            caddy_status = inspect_container("slipstream-caddy")
+            has_token = bool((cfg.get("cf_api_token") or "").strip())
+            safe_cfg = dict(cfg)
+            safe_cfg["cf_api_token_set"] = has_token
+            safe_cfg["cf_api_token"] = ""
+            self._send_json(
+                200,
+                {
+                    "config": safe_cfg,
+                    "routes": routes,
+                    "vm_ip": vm_ip,
+                    "effective_ip": (cfg.get("listen_ip") or "").strip() or vm_ip,
+                    "caddy_status": caddy_status,
+                    "root_ca_available": os.path.isfile(CADDY_ROOT_CA_PATH),
+                    "caddyfile_preview": render_caddyfile(cfg, routes, redact_token=True),
+                },
+            )
+            return
+
+        if path == "/api/ingress/root-ca":
+            if not os.path.isfile(CADDY_ROOT_CA_PATH):
+                self._send_json(404, {"error": "本地 CA 根证书尚未生成（请先启用本地自签模式并应用配置）"})
+                return
+            with open(CADDY_ROOT_CA_PATH, "rb") as fh:
+                cert_bytes = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-x509-ca-cert")
+            self.send_header("Content-Disposition", 'attachment; filename="slipstream-local-ca.crt"')
+            self.send_header("Content-Length", str(len(cert_bytes)))
+            self.end_headers()
+            self.wfile.write(cert_bytes)
+            return
+
         if path == "/api/proxy-records":
             poll_mihomo_connections_once()
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -2130,6 +2327,79 @@ class AdminHandler(BaseHTTPRequestHandler):
             )
             sync_devices_export(db)
             self._send_json(200, {"ok": True, "device": saved})
+            return
+
+        if path == "/api/ingress/config":
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            listen_ip = str(body.get("listen_ip", "")).strip()
+            if listen_ip:
+                try:
+                    ipaddress.ip_address(listen_ip)
+                except ValueError:
+                    self._send_json(400, {"error": "入口监听 IP 格式无效"})
+                    return
+            update_cfg = {}
+            if "enabled" in body:
+                update_cfg["enabled"] = bool(body["enabled"])
+            if "tls_mode" in body:
+                update_cfg["tls_mode"] = str(body["tls_mode"]).strip()
+            if "acme_email" in body:
+                update_cfg["acme_email"] = str(body["acme_email"]).strip()
+            if "listen_ip" in body:
+                update_cfg["listen_ip"] = listen_ip
+            if body.get("clear_cf_token"):
+                update_cfg["cf_api_token"] = ""
+            elif "cf_api_token" in body and str(body.get("cf_api_token") or "").strip():
+                update_cfg["cf_api_token"] = str(body["cf_api_token"]).strip()
+            db = get_db()
+            saved = db.set_ingress_config(update_cfg)
+            sync_ingress_export(db)
+            safe_saved = dict(saved)
+            safe_saved["cf_api_token_set"] = bool((saved.get("cf_api_token") or "").strip())
+            safe_saved["cf_api_token"] = ""
+            self._send_json(200, {"ok": True, "config": safe_saved})
+            return
+
+        m_ing_put = re.match(r"^/api/ingress/routes/(\d+)$", path)
+        if m_ing_put:
+            rid = int(m_ing_put.group(1))
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(400, {"error": "无效 JSON: {}".format(exc)})
+                return
+            db = get_db()
+            if not db.get_ingress_route(rid):
+                self._send_json(404, {"error": "内网反代规则不存在"})
+                return
+            errors = validate_ingress_route_payload(body, partial=True)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            fields = {}
+            if "domain" in body:
+                dom = str(body["domain"]).strip().lower()
+                dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].split(":", 1)[0]
+                fields["domain"] = dom
+            if "upstream" in body:
+                fields["upstream"] = normalize_ingress_upstream(body["upstream"])
+            for k in ("tls_mode", "note"):
+                if k in body:
+                    fields[k] = str(body[k]).strip()
+            for k in ("enabled", "insecure_skip_verify", "websocket"):
+                if k in body:
+                    fields[k] = bool(body[k])
+            try:
+                updated = db.update_ingress_route(rid, fields)
+            except Exception as exc:
+                self._send_json(400, {"error": "更新失败（可能域名重复）: {}".format(exc)})
+                return
+            sync_ingress_export(db)
+            self._send_json(200, {"ok": True, "route": updated})
             return
 
         if path == "/api/sentinel/config":
@@ -2425,6 +2695,61 @@ class AdminHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/ingress/routes":
+            errors = validate_ingress_route_payload(body, partial=False)
+            if errors:
+                self._send_json(400, {"error": "；".join(errors)})
+                return
+            dom = str(body.get("domain", "")).strip().lower()
+            dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].split(":", 1)[0]
+            upstream = normalize_ingress_upstream(body.get("upstream", ""))
+            db = get_db()
+            try:
+                created = db.create_ingress_route(
+                    domain=dom,
+                    upstream=upstream,
+                    tls_mode=str(body.get("tls_mode", "inherit")).strip() or "inherit",
+                    insecure_skip_verify=bool(body.get("insecure_skip_verify", False)),
+                    websocket=bool(body.get("websocket", True)),
+                    enabled=bool(body.get("enabled", True)),
+                    note=str(body.get("note", "")).strip()[:80],
+                )
+            except Exception as exc:
+                self._send_json(400, {"error": "添加失败（可能域名已存在）: {}".format(exc)})
+                return
+            sync_ingress_export(db)
+            db.record_audit_log("create_ingress_route", True, 0, "新增内网反代: {} -> {}".format(dom, upstream))
+            self._send_json(201, {"ok": True, "route": created})
+            return
+
+        if path == "/api/ingress/test-upstream":
+            upstream = str(body.get("upstream", "")).strip()
+            result = test_ingress_upstream(upstream)
+            self._send_json(200 if result.get("ok") else 422, result)
+            return
+
+        if path == "/api/ingress/apply":
+            db = get_db()
+            sync_ingress_export(db)
+            rc1, out1, ms1 = run_script([os.path.join(ROOT_DIR, "scripts", "ingress-apply.sh")], timeout=180)
+            rc2, out2, ms2 = run_script([os.path.join(ROOT_DIR, "scripts", "update.sh"), "--skip-fetch"], timeout=120)
+            ok = rc1 == 0 and rc2 == 0
+            combined = "=== [1/2] 应用 Caddy 反代服务 ===\n{}\n=== [2/2] 同步 mihomo DNS 分流与直连规则 ===\n{}".format(
+                (out1 or "").strip(), (out2 or "").strip()
+            )
+            db.record_audit_log("ingress_apply", ok, ms1 + ms2, combined)
+            self._send_json(
+                200 if ok else 500,
+                {
+                    "ok": ok,
+                    "caddy_ok": rc1 == 0,
+                    "dns_ok": rc2 == 0,
+                    "elapsed_ms": ms1 + ms2,
+                    "output": combined,
+                },
+            )
+            return
+
         if path == "/api/actions/probe":
             env_data = read_env_dict()
             res = run_connectivity_probe(env_data.get("MIXED_PORT", "7890"))
@@ -2604,6 +2929,20 @@ class AdminHandler(BaseHTTPRequestHandler):
             dom = m_smart_del.group(1)
             db = get_db()
             db.delete_smart_domain(dom)
+            self._send_json(200, {"ok": True})
+            return
+
+        m_ing_del = re.match(r"^/api/ingress/routes/(\d+)$", path)
+        if m_ing_del:
+            rid = int(m_ing_del.group(1))
+            db = get_db()
+            existing = db.get_ingress_route(rid)
+            if not existing:
+                self._send_json(404, {"error": "内网反代规则不存在"})
+                return
+            db.delete_ingress_route(rid)
+            sync_ingress_export(db)
+            db.record_audit_log("delete_ingress_route", True, 0, "删除内网反代: {}".format(existing["domain"]))
             self._send_json(200, {"ok": True})
             return
 

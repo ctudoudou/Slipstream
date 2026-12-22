@@ -64,6 +64,36 @@ DNS_EXTRA_FAKEIP_FILTER=()
 DNS_HOSTS_DOMAINS=()
 DNS_HOSTS_IPS=()
 
+USE_INGRESS_JSON=0
+INGRESS_DOMAINS=()
+INGRESS_LISTEN_IP=""
+
+load_ingress_config() {
+  local ingress_file="${SLIPSTREAM_ROOT}/runtime/ingress.json"
+  USE_INGRESS_JSON=0
+  INGRESS_DOMAINS=()
+  INGRESS_LISTEN_IP=""
+  if [[ ! -f "$ingress_file" ]]; then
+    return 0
+  fi
+  local enabled
+  enabled="$(jq -r 'if .config.enabled == true then "true" else "false" end' "$ingress_file" 2>/dev/null || echo "false")"
+  if [[ "$enabled" != "true" ]]; then
+    return 0
+  fi
+  INGRESS_LISTEN_IP="$(jq -r '.config.listen_ip // ""' "$ingress_file" 2>/dev/null || echo "")"
+  if [[ -z "$INGRESS_LISTEN_IP" && -n "${VM_STATIC_IP:-}" ]]; then
+    INGRESS_LISTEN_IP="${VM_STATIC_IP%%/*}"
+  fi
+  local dom
+  while IFS= read -r dom; do
+    [[ -n "$dom" ]] && INGRESS_DOMAINS+=("$dom")
+  done < <(jq -r '.routes[]? | select(.enabled == true) | .domain // empty' "$ingress_file" 2>/dev/null || true)
+  if [[ "${#INGRESS_DOMAINS[@]}" -gt 0 && -n "$INGRESS_LISTEN_IP" ]]; then
+    USE_INGRESS_JSON=1
+  fi
+}
+
 load_dns_config() {
   local dns_file="${SLIPSTREAM_ROOT}/runtime/dns.json"
   if [[ ! -f "$dns_file" ]]; then
@@ -116,7 +146,7 @@ load_dns_config() {
 apply_dns_and_adblock_postprocess() {
   local config_file="$1"
   local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
-  if [[ "$USE_DNS_JSON" -ne 1 && ! -f "$dev_file" ]]; then
+  if [[ "$USE_DNS_JSON" -ne 1 && "$USE_INGRESS_JSON" -ne 1 && ! -f "$dev_file" ]]; then
     return 0
   fi
 
@@ -135,14 +165,23 @@ apply_dns_and_adblock_postprocess() {
       fi
     fi
 
-    if [[ "$line" == "dns:" && "$USE_DNS_JSON" -eq 1 ]]; then
+    if [[ "$line" == "dns:" && ( "$USE_DNS_JSON" -eq 1 || "$USE_INGRESS_JSON" -eq 1 ) ]]; then
       in_dns=1
-      if [[ "${#DNS_HOSTS_DOMAINS[@]}" -gt 0 ]]; then
+      if [[ "${#DNS_HOSTS_DOMAINS[@]}" -gt 0 || "$USE_INGRESS_JSON" -eq 1 ]]; then
         printf 'hosts:\n' >> "$tmp_out"
         for ((i = 0; i < ${#DNS_HOSTS_DOMAINS[@]}; i++)); do
           printf '  "%s": %s\n' "${DNS_HOSTS_DOMAINS[$i]}" "${DNS_HOSTS_IPS[$i]}" >> "$tmp_out"
         done
+        if [[ "$USE_INGRESS_JSON" -eq 1 ]]; then
+          for item in "${INGRESS_DOMAINS[@]}"; do
+            printf '  "%s": %s\n' "$item" "$INGRESS_LISTEN_IP" >> "$tmp_out"
+          done
+        fi
         printf '\n' >> "$tmp_out"
+      fi
+      local eff_use_hosts="${DNS_USE_HOSTS}"
+      if [[ "$USE_INGRESS_JSON" -eq 1 ]]; then
+        eff_use_hosts="true"
       fi
       cat >> "$tmp_out" <<EOF
 dns:
@@ -150,7 +189,7 @@ dns:
   listen: 0.0.0.0:53
   ipv6: ${IPV6_ENABLE}
   cache-algorithm: ${DNS_CACHE_ALGO}
-  use-hosts: ${DNS_USE_HOSTS}
+  use-hosts: ${eff_use_hosts}
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
@@ -179,18 +218,35 @@ EOF
       for item in "${DNS_EXTRA_FAKEIP_FILTER[@]+"${DNS_EXTRA_FAKEIP_FILTER[@]}"}"; do
         printf '    - "%s"\n' "$item" >> "$tmp_out"
       done
+      if [[ "$USE_INGRESS_JSON" -eq 1 ]]; then
+        for item in "${INGRESS_DOMAINS[@]}"; do
+          printf '    - "%s"\n' "$item" >> "$tmp_out"
+        done
+      fi
       printf '  default-nameserver:\n' >> "$tmp_out"
-      for item in "${DNS_DEFAULT_NS[@]}"; do
-        printf '    - %s\n' "$item" >> "$tmp_out"
-      done
+      if [[ "${#DNS_DEFAULT_NS[@]}" -gt 0 ]]; then
+        for item in "${DNS_DEFAULT_NS[@]}"; do
+          printf '    - %s\n' "$item" >> "$tmp_out"
+        done
+      else
+        printf '    - 223.5.5.5\n    - 119.29.29.29\n' >> "$tmp_out"
+      fi
       printf '  nameserver:\n' >> "$tmp_out"
-      for item in "${DNS_UPSTREAM_NS[@]}"; do
-        printf '    - %s\n' "$item" >> "$tmp_out"
-      done
+      if [[ "${#DNS_UPSTREAM_NS[@]}" -gt 0 ]]; then
+        for item in "${DNS_UPSTREAM_NS[@]}"; do
+          printf '    - %s\n' "$item" >> "$tmp_out"
+        done
+      else
+        printf '    - https://dns.alidns.com/dns-query\n    - https://doh.pub/dns-query\n' >> "$tmp_out"
+      fi
       printf '  proxy-server-nameserver:\n' >> "$tmp_out"
-      for item in "${DNS_UPSTREAM_NS[@]}"; do
-        printf '    - %s\n' "$item" >> "$tmp_out"
-      done
+      if [[ "${#DNS_UPSTREAM_NS[@]}" -gt 0 ]]; then
+        for item in "${DNS_UPSTREAM_NS[@]}"; do
+          printf '    - %s\n' "$item" >> "$tmp_out"
+        done
+      else
+        printf '    - https://dns.alidns.com/dns-query\n    - https://doh.pub/dns-query\n' >> "$tmp_out"
+      fi
       printf '\n' >> "$tmp_out"
       continue
     fi
@@ -210,6 +266,12 @@ EOF
     fi
 
     if [[ "$line" == "  - DOMAIN,cp.cloudflare.com,Proxy" ]]; then
+      # 注入内网反代域名直连规则（避免内网直达域名误走代理/Cloudflare Tunnel）
+      if [[ "$USE_INGRESS_JSON" -eq 1 ]]; then
+        for item in "${INGRESS_DOMAINS[@]}"; do
+          printf '  - DOMAIN,%s,DIRECT\n' "$item" >> "$tmp_out"
+        done
+      fi
       # 注入设备级分流策略（runtime/devices.json 中配置了 policy_override 的局域网设备）
       local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
       if [[ -f "$dev_file" ]]; then
@@ -251,187 +313,7 @@ ROUTING_SVC_TARGETS=()
 load_routing_config() {
   local routing_file="${SLIPSTREAM_ROOT}/runtime/routing.json"
   if [[ ! -f "$routing_file" ]]; then
-    USE_DNS_JSON=0
-DNS_ADBLOCK_ENABLED="false"
-DNS_ADBLOCK_ACTION="REJECT"
-DNS_ADBLOCK_URL=""
-DNS_CACHE_ALGO="arc"
-DNS_USE_HOSTS="true"
-DNS_DEFAULT_NS=()
-DNS_UPSTREAM_NS=()
-DNS_EXTRA_FAKEIP_FILTER=()
-DNS_HOSTS_DOMAINS=()
-DNS_HOSTS_IPS=()
-
-load_dns_config() {
-  local dns_file="${SLIPSTREAM_ROOT}/runtime/dns.json"
-  if [[ ! -f "$dns_file" ]]; then
-    USE_DNS_JSON=0
-    return 0
-  fi
-
-  USE_DNS_JSON=1
-  DNS_ADBLOCK_ENABLED="$(jq -r 'if .adblock_enabled == false then "false" else "true" end' "$dns_file" 2>/dev/null || echo "true")"
-  DNS_ADBLOCK_ACTION="$(jq -r '.adblock_action // "REJECT"' "$dns_file" 2>/dev/null || echo "REJECT")"
-  DNS_ADBLOCK_URL="$(jq -r '.adblock_ruleset_url // ""' "$dns_file" 2>/dev/null || echo "")"
-  if [[ -z "$DNS_ADBLOCK_URL" ]]; then
-    DNS_ADBLOCK_URL="${RULESET_BASE}/geosite/category-ads-all.mrs"
-  fi
-  DNS_CACHE_ALGO="$(jq -r '.cache_algorithm // "arc"' "$dns_file" 2>/dev/null || echo "arc")"
-  DNS_USE_HOSTS="$(jq -r 'if .use_hosts == false then "false" else "true" end' "$dns_file" 2>/dev/null || echo "true")"
-
-  DNS_DEFAULT_NS=()
-  local item
-  while IFS= read -r item; do
-    [[ -n "$item" ]] && DNS_DEFAULT_NS+=("$item")
-  done < <(jq -r '.default_nameserver[]? // empty' "$dns_file" 2>/dev/null || true)
-  if [[ "${#DNS_DEFAULT_NS[@]}" -eq 0 ]]; then
-    DNS_DEFAULT_NS=("223.5.5.5" "119.29.29.29")
-  fi
-
-  DNS_UPSTREAM_NS=()
-  while IFS= read -r item; do
-    [[ -n "$item" ]] && DNS_UPSTREAM_NS+=("$item")
-  done < <(jq -r '.nameserver[]? // empty' "$dns_file" 2>/dev/null || true)
-  if [[ "${#DNS_UPSTREAM_NS[@]}" -eq 0 ]]; then
-    DNS_UPSTREAM_NS=("https://dns.alidns.com/dns-query" "https://doh.pub/dns-query")
-  fi
-
-  DNS_EXTRA_FAKEIP_FILTER=()
-  while IFS= read -r item; do
-    [[ -n "$item" ]] && DNS_EXTRA_FAKEIP_FILTER+=("$item")
-  done < <(jq -r '.extra_fake_ip_filter[]? // empty' "$dns_file" 2>/dev/null || true)
-
-  DNS_HOSTS_DOMAINS=()
-  DNS_HOSTS_IPS=()
-  local hdom hip
-  while IFS=$'\x1f' read -r hdom hip; do
-    [[ -n "$hdom" && -n "$hip" ]] || continue
-    DNS_HOSTS_DOMAINS+=("$hdom")
-    DNS_HOSTS_IPS+=("$hip")
-  done < <(jq -r '.hosts[]? | [.domain, .ip] | join("\u001f")' "$dns_file" 2>/dev/null || true)
-}
-
-apply_dns_and_adblock_postprocess() {
-  local config_file="$1"
-  local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
-  if [[ "$USE_DNS_JSON" -ne 1 && ! -f "$dev_file" ]]; then
-    return 0
-  fi
-
-  local tmp_out="${config_file}.dnsopt"
-  : > "$tmp_out"
-
-  local in_dns=0
-  local line item i
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    if [[ "$in_dns" -eq 1 ]]; then
-      if [[ "$line" =~ ^[a-zA-Z0-9_-]+: ]]; then
-        in_dns=0
-      else
-        continue
-      fi
-    fi
-
-    if [[ "$line" == "dns:" && "$USE_DNS_JSON" -eq 1 ]]; then
-      in_dns=1
-      if [[ "${#DNS_HOSTS_DOMAINS[@]}" -gt 0 ]]; then
-        printf 'hosts:\n' >> "$tmp_out"
-        for ((i = 0; i < ${#DNS_HOSTS_DOMAINS[@]}; i++)); do
-          printf '  "%s": %s\n' "${DNS_HOSTS_DOMAINS[$i]}" "${DNS_HOSTS_IPS[$i]}" >> "$tmp_out"
-        done
-        printf '\n' >> "$tmp_out"
-      fi
-      cat >> "$tmp_out" <<EOF
-dns:
-  enable: true
-  listen: 0.0.0.0:53
-  ipv6: ${IPV6_ENABLE}
-  cache-algorithm: ${DNS_CACHE_ALGO}
-  use-hosts: ${DNS_USE_HOSTS}
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-    - "*.lan"
-    - "*.local"
-    - "*.localdomain"
-    - "*.home.arpa"
-    - "+.msftconnecttest.com"
-    - "+.msftncsi.com"
-    - "time.*.com"
-    - "ntp.*.com"
-    - "+.pool.ntp.org"
-    - "stun.*.*"
-    - "+.stun.*.*"
-    - "+.qq.com"
-    - "+.weixin.qq.com"
-    - "+.wechat.com"
-    - "+.tencent.com"
-    - "tracker.*"
-    - "+.tracker.*"
-    - "router.bittorrent.com"
-    - "router.utorrent.com"
-    - "dht.transmissionbt.com"
-    - "rule-set:private"
-EOF
-      for item in "${DNS_EXTRA_FAKEIP_FILTER[@]+"${DNS_EXTRA_FAKEIP_FILTER[@]}"}"; do
-        printf '    - "%s"\n' "$item" >> "$tmp_out"
-      done
-      printf '  default-nameserver:\n' >> "$tmp_out"
-      for item in "${DNS_DEFAULT_NS[@]}"; do
-        printf '    - %s\n' "$item" >> "$tmp_out"
-      done
-      printf '  nameserver:\n' >> "$tmp_out"
-      for item in "${DNS_UPSTREAM_NS[@]}"; do
-        printf '    - %s\n' "$item" >> "$tmp_out"
-      done
-      printf '  proxy-server-nameserver:\n' >> "$tmp_out"
-      for item in "${DNS_UPSTREAM_NS[@]}"; do
-        printf '    - %s\n' "$item" >> "$tmp_out"
-      done
-      printf '\n' >> "$tmp_out"
-      continue
-    fi
-
-    if [[ "$line" == "rule-providers:" && "$DNS_ADBLOCK_ENABLED" == "true" ]]; then
-      printf '%s\n' "$line" >> "$tmp_out"
-      cat >> "$tmp_out" <<EOF
-  adblock:
-    type: http
-    behavior: domain
-    format: mrs
-    url: "${DNS_ADBLOCK_URL}"
-    path: ./ruleset/adblock.mrs
-    interval: 86400
-EOF
-      continue
-    fi
-
-    if [[ "$line" == "  - DOMAIN,cp.cloudflare.com,Proxy" ]]; then
-      # 注入设备级分流策略（runtime/devices.json 中配置了 policy_override 的局域网设备）
-      local dev_file="${SLIPSTREAM_ROOT}/runtime/devices.json"
-      if [[ -f "$dev_file" ]]; then
-        local dip dpol
-        while IFS=$'\x1f' read -r dip dpol; do
-          [[ -n "$dip" && -n "$dpol" ]] || continue
-          printf '  - SRC-IP-CIDR,%s/32,%s\n' "$dip" "$dpol" >> "$tmp_out"
-        done < <(jq -r '.[]? | select((.policy_override // "") != "") | [.ip, .policy_override] | join("\u001f")' "$dev_file" 2>/dev/null || true)
-      fi
-      if [[ "$DNS_ADBLOCK_ENABLED" == "true" ]]; then
-        printf '  - RULE-SET,adblock,%s\n' "${DNS_ADBLOCK_ACTION}" >> "$tmp_out"
-      fi
-      printf '%s\n' "$line" >> "$tmp_out"
-      continue
-    fi
-
-    printf '%s\n' "$line" >> "$tmp_out"
-  done < "$config_file"
-
-  mv -f "$tmp_out" "$config_file"
-}
-
-USE_ROUTING_JSON=0
+    USE_ROUTING_JSON=0
     return 0
   fi
 
@@ -1440,6 +1322,7 @@ main() {
   load_active_subscriptions
   load_routing_config
   load_dns_config
+  load_ingress_config
   render_config "${staging_dir}/config.yaml"
   apply_dns_and_adblock_postprocess "${staging_dir}/config.yaml"
 

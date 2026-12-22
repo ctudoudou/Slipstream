@@ -200,6 +200,28 @@ class SlipstreamDB:
                     probed_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_path_probes_domain ON path_probes(domain, probed_at DESC);
+
+                CREATE TABLE IF NOT EXISTS ingress_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    tls_mode TEXT NOT NULL DEFAULT 'cloudflare',
+                    cf_api_token TEXT NOT NULL DEFAULT '',
+                    acme_email TEXT NOT NULL DEFAULT '',
+                    listen_ip TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ingress_routes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL UNIQUE,
+                    upstream TEXT NOT NULL,
+                    tls_mode TEXT NOT NULL DEFAULT 'inherit',
+                    insecure_skip_verify INTEGER NOT NULL DEFAULT 0,
+                    websocket INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # 向后兼容老数据库：为 node_profiles 补充解锁检测列
@@ -1423,3 +1445,130 @@ class SlipstreamDB:
         with self._connect() as conn:
             conn.execute("UPDATE service_routes SET {} WHERE id = ?".format(", ".join(sets)), params)
         return self.get_service_route(sid)
+
+    # ========================
+    # 内网域名反代 (Caddy + Split-Horizon DNS)
+    # ========================
+    def get_ingress_config(self):
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM ingress_config WHERE id = 1").fetchone()
+            if not row:
+                return {
+                    "enabled": False,
+                    "tls_mode": "cloudflare",
+                    "cf_api_token": "",
+                    "acme_email": "",
+                    "listen_ip": "",
+                    "updated_at": "",
+                }
+            item = dict(row)
+            item["enabled"] = bool(item["enabled"])
+            item.pop("id", None)
+            return item
+
+    def set_ingress_config(self, cfg):
+        cur = self.get_ingress_config()
+        enabled = bool(cfg["enabled"]) if "enabled" in cfg else cur["enabled"]
+        tls_mode = str(cfg.get("tls_mode", cur["tls_mode"]) or "cloudflare").strip()
+        if tls_mode not in ("cloudflare", "internal", "http"):
+            tls_mode = "cloudflare"
+        cf_api_token = cur["cf_api_token"]
+        if "cf_api_token" in cfg and cfg["cf_api_token"] is not None:
+            cf_api_token = str(cfg["cf_api_token"]).strip()
+        acme_email = str(cfg.get("acme_email", cur["acme_email"]) or "").strip()
+        listen_ip = str(cfg.get("listen_ip", cur["listen_ip"]) or "").strip()
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ingress_config
+                (id, enabled, tls_mode, cf_api_token, acme_email, listen_ip, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?)
+                """,
+                (1 if enabled else 0, tls_mode, cf_api_token, acme_email, listen_ip, now),
+            )
+        return self.get_ingress_config()
+
+    def list_ingress_routes(self):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM ingress_routes ORDER BY id ASC").fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["enabled"] = bool(item["enabled"])
+                item["insecure_skip_verify"] = bool(item["insecure_skip_verify"])
+                item["websocket"] = bool(item["websocket"])
+                out.append(item)
+            return out
+
+    def get_ingress_route(self, rid):
+        with self._connect() as conn:
+            r = conn.execute("SELECT * FROM ingress_routes WHERE id = ?", (rid,)).fetchone()
+            if not r:
+                return None
+            item = dict(r)
+            item["enabled"] = bool(item["enabled"])
+            item["insecure_skip_verify"] = bool(item["insecure_skip_verify"])
+            item["websocket"] = bool(item["websocket"])
+            return item
+
+    def create_ingress_route(
+        self,
+        domain,
+        upstream,
+        tls_mode="inherit",
+        insecure_skip_verify=False,
+        websocket=True,
+        enabled=True,
+        note="",
+    ):
+        now = self._now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ingress_routes
+                (domain, upstream, tls_mode, insecure_skip_verify, websocket, enabled, note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    domain.lower().strip(),
+                    upstream.strip(),
+                    tls_mode or "inherit",
+                    1 if insecure_skip_verify else 0,
+                    1 if websocket else 0,
+                    1 if enabled else 0,
+                    note or "",
+                    now,
+                ),
+            )
+            rid = cur.lastrowid
+        return self.get_ingress_route(rid)
+
+    def update_ingress_route(self, rid, fields):
+        allowed = ("domain", "upstream", "tls_mode", "insecure_skip_verify", "websocket", "enabled", "note")
+        sets = []
+        params = []
+        for k in allowed:
+            if k in fields:
+                v = fields[k]
+                if k in ("enabled", "insecure_skip_verify", "websocket"):
+                    v = 1 if v else 0
+                elif k == "domain":
+                    v = str(v).lower().strip()
+                else:
+                    v = str(v).strip()
+                sets.append("{} = ?".format(k))
+                params.append(v)
+        if not sets:
+            return self.get_ingress_route(rid)
+        sets.append("updated_at = ?")
+        params.append(self._now())
+        params.append(rid)
+        with self._connect() as conn:
+            conn.execute("UPDATE ingress_routes SET {} WHERE id = ?".format(", ".join(sets)), params)
+        return self.get_ingress_route(rid)
+
+    def delete_ingress_route(self, rid):
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM ingress_routes WHERE id = ?", (rid,))
+            return cur.rowcount > 0
